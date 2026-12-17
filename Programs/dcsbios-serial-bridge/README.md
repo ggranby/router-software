@@ -1,18 +1,17 @@
-# DCS-BIOS Serial Bridge (WIP)
+# Hornet Link bridge (`hornet-link.exe`)
 
-This is a new standalone Windows GUI replacement for the legacy serial bridge batch scripts.
+Windows GUI that connects the Hornet-native DCS exporter (`lua/HornetLinkNative.lua`)
+to panels on COM ports using protocol v2.
 
-Current implementation status:
-- GUI with mode selection (UDP/TCP)
-- COM port entry or auto-detect
-- Start/Stop connection button
-- F8 hotkey toggles Start/Stop
-- Resizable dark-themed UI with responsive layout
-- Export Log button (saves session log to UTF-8 .txt)
-- Single-process fanout to multiple COM ports
-- Dry-run smoke-test mode (network only, no serial writes)
-- Periodic packet count logging to verify data reception
-- Startup flags for wrapper compatibility (`--autostart`, `--udp`, `--tcp`, `--ports=...`, `--dry-run`)
+What it does:
+- Receives exporter state on UDP `127.0.0.1:42003`; sends panel inputs to `127.0.0.1:42004`
+- Opens any number of COM ports (250000 8N1); asks each for a protocol v2 HELLO and
+  keeps asking until a board answers
+- Sends each link only the controls its nodes subscribed to
+- Mode buttons: Sim, Lamp Test, Maintenance, Wiring Test
+- Show Nodes lists every link and the boards behind it
+- Log channels for state changes, axes, gauges and diagnostics (frame decodes)
+- Export Log, capture-to-disk, self-test, F8 toggles Start/Stop, dry-run mode
 
 ## Build (Visual Studio C++ Build Tools)
 
@@ -50,16 +49,14 @@ build-package.cmd Debug
 Binary output:
 - `build/Release/hornet-link.exe`
 - `build/package/hornet-link-Release/hornet-link.exe`
-- `build/package/hornet-link-Release/json/` (bundled DCS-BIOS control database when found)
 - `dist/hornet-link-Release.zip` (from helper script)
 
 Release package contents currently include:
 - `hornet-link.exe`
-- `device_profiles.json`
+- `HornetLinkNative.lua`
 - `quick-start.cmd`
 - `README.md`
 - `LICENSE` (when available)
-- `json/` control database folder (when found)
 
 ## Optional Dear ImGui Prototype
 
@@ -83,24 +80,14 @@ ImGui prototype output:
 
 ## Runtime defaults
 
-- UDP mode listens on `0.0.0.0:5010` and joins multicast `239.255.50.10`
-- TCP mode connects to `127.0.0.1:7778`
-- Serial ports are configured to `250000 8N1`
-- The bridge looks for control-reference JSON in this order: `json/` beside the executable, then generated DCS folders under `Saved Games`, then repository-relative doc folders
-- `build-package.cmd` bundles generated control-reference JSON from `Saved Games\DCS\Scripts\DCS-BIOS\doc\json` when available
+- Exporter state on UDP `127.0.0.1:42003`, inputs to `127.0.0.1:42004` (loopback only)
+- Serial ports are configured to `250000 8N1`, DTR/RTS off
+- COM ports are remembered in `hornet-link.ini` beside the executable
 
 ## Startup flags
 
 - `--autostart` starts bridging as soon as the window opens
-- `--udp` forces UDP mode
-- `--tcp` forces TCP mode
 - `--ports=3,4,5` preloads COM port list
-- `--dry-run` receives network data and logs packet flow without opening/writing COM ports
+- `--dry-run` receives exporter data and logs it without opening COM ports
 - `--imgui` (quick-start only) builds/launches the optional Dear ImGui prototype target
 - positional argument `3` is treated as legacy single COM selection compatibility
-
-## Notes
-
-This folder is intentionally isolated from the rest of the repository to minimize impact while development is in progress.
-
-The bridge automatically retries socket initialization and reconnects after socket errors with bounded backoff.

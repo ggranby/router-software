@@ -7,7 +7,7 @@
  * from a direct pin to a shift register is a one-word change:
  * @code
  *   Hornet::Switch masterArm(Hornet::MasterArm::MasterArm, Hornet::pin(4));
- *   Hornet::Switch masterArm(Hornet::MasterArm::MasterArm, shiftIn.bit(4));
+ *   Hornet::Switch masterArm(Hornet::MasterArm::MasterArm, shiftIn.pin(4));
  * @endcode
  * Contacts are active-low: wire the switch between the input and GND. Direct
  * pins get the internal pull-up automatically.
@@ -139,8 +139,8 @@ inline DigitalOut output(uint8_t p) { return DigitalOut{&DirectOutputs::instance
 
 /**
  * @brief Chain of up to 8 74HC165 chips (64 contacts).
- * bit(0) is the first bit shifted out (input H of the chip whose QH pin goes
- * to the Arduino); bit(8) is the first bit of the next chip in the chain.
+ * pin(0) is the first bit shifted out (input H of the chip whose QH pin goes
+ * to the Arduino); pin(8) is the first bit of the next chip in the chain.
  * Use the wiring test to confirm which bit a switch landed on.
  */
 class Hc165 : public DigitalSource {
@@ -149,7 +149,7 @@ public:
         : load_(loadPin), clock_(clockPin), data_(dataPin), chips_(chips > 8 ? 8 : chips) {
         registerForScan();
     }
-    DigitalIn bit(uint8_t n) { return DigitalIn{this, n}; }
+    DigitalIn pin(uint8_t n) { return DigitalIn{this, n}; }
 
     void configure(uint8_t) override {
         if (configured_) return;
@@ -192,7 +192,7 @@ public:
         : latch_(latchPin), clock_(clockPin), data_(dataPin), chips_(chips > 8 ? 8 : chips) {
         registerForFlush();
     }
-    DigitalOut bit(uint8_t n) { return DigitalOut{this, n, false}; }
+    DigitalOut pin(uint8_t n) { return DigitalOut{this, n, false}; }
 
     void configure(uint8_t) override {
         if (configured_) return;

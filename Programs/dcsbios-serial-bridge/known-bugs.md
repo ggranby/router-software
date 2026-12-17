@@ -1,4 +1,4 @@
-# Known Bugs - DCS-BIOS Serial Bridge
+# Known Bugs - Hornet Link bridge
 
 Tracking minor issues discovered during testing and operation. These will be prioritized and addressed in future sessions.
 

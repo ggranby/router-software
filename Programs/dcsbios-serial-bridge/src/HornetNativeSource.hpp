@@ -20,9 +20,8 @@ namespace hornet_native {
 /**
  * @brief Receives HornetLinkNative.lua state datagrams and forwards inputs.
  *
- * The source deliberately owns only the native exporter transport.  Bridge
- * integration can consume the CatalogState and dirty-id callback without
- * coupling this path to the legacy 64 KiB BiosStateMap interface.
+ * The source owns only the exporter transport. state() and onFrameSync run on
+ * the worker thread; BridgeController reads the state only from that callback.
  */
 class HornetNativeSource {
 public:

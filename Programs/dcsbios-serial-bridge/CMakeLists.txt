@@ -9,18 +9,11 @@ option(HORNET_LINK_ENABLE_IMGUI "Build optional Dear ImGui UI prototype target" 
 
 add_executable(hornet-link WIN32
     src/main.cpp
-    src/BiosProtocol.hpp
-    src/ControlDatabase.hpp
-    src/DeviceRegistry.hpp
-    src/SimSource.hpp
-    src/DcsBiosSource.hpp
-    src/DcsDirectSource.hpp
-    src/HornetNativeSource.hpp
+    src/HornetNative.hpp
     src/HornetNativeLink.hpp
-    src/ReplayFileSource.hpp
-    src/MsfsSource.hpp
-    src/ProfileStore.hpp
-    src/RS485ProtocolSpec.hpp
+    src/HornetNativeSource.hpp
+    src/LogPost.hpp
+    src/TextConv.hpp
 )
 
 target_include_directories(hornet-link PRIVATE
@@ -56,14 +49,6 @@ if(MSVC)
     target_compile_options(hornet-link PRIVATE /W4 /permissive- /utf-8 /sdl /guard:cf)
     target_link_options(hornet-link PRIVATE /guard:cf /DYNAMICBASE /NXCOMPAT /CETCOMPAT)
 endif()
-
-# Copy seed configuration files to build directory
-add_custom_command(TARGET hornet-link POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy
-        ${CMAKE_CURRENT_SOURCE_DIR}/src/device_profiles.json
-        $<TARGET_FILE_DIR:hornet-link>/device_profiles.json
-    COMMENT "Copying device_profiles.json to build output directory"
-)
 
 if(HORNET_LINK_ENABLE_IMGUI)
     set(IMGUI_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/imgui")
@@ -115,7 +100,7 @@ install(TARGETS hornet-link
 )
 
 install(FILES
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/device_profiles.json
+    ${CMAKE_CURRENT_SOURCE_DIR}/lua/HornetLinkNative.lua
     ${CMAKE_CURRENT_SOURCE_DIR}/quick-start.cmd
     ${CMAKE_CURRENT_SOURCE_DIR}/README.md
     DESTINATION .

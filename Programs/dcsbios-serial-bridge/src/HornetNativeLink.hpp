@@ -14,23 +14,26 @@
 namespace hornet_native {
 
 /**
- * @brief Starts protocol v2 discovery and reports when v1 fallback is due.
+ * @brief Starts protocol v2 discovery and reports a link that never answers.
  *
  * Serial ownership remains with the bridge. The bridge supplies bytes through
- * feed(), forwards encoded bytes through write, and calls poll() from its
- * serial/session loop until either v2 is confirmed or fallback is requested.
+ * feed(), forwards encoded bytes through session.write, and calls poll() from
+ * its serial loop. If no v2 frame arrives within helloWindow, poll() returns
+ * true once and calls onHelloTimeout, so the bridge can tell the operator the
+ * board is not running Hornet.h firmware (or is still booting).
  */
 class NativeLinkNegotiator {
 public:
-    static constexpr std::chrono::milliseconds kHelloWindow{200};
+    static constexpr std::chrono::milliseconds kDefaultHelloWindow{2000};
 
     LinkSession session;
-    std::function<void()> fallbackToV1;
+    std::function<void()> onHelloTimeout;
+    std::chrono::milliseconds helloWindow = kDefaultHelloWindow;
 
     void start() {
-        fallbackIssued_ = false;
+        timeoutIssued_ = false;
         started_ = true;
-        deadline_ = Clock::now() + kHelloWindow;
+        deadline_ = Clock::now() + helloWindow;
         session.start();
     }
 
@@ -43,16 +46,16 @@ public:
     }
 
     bool poll() {
-        if (!started_ || fallbackIssued_ || session.v2Confirmed()) return false;
+        if (!started_ || timeoutIssued_ || session.v2Confirmed()) return false;
         if (Clock::now() < deadline_) return false;
-        fallbackIssued_ = true;
-        if (fallbackToV1) fallbackToV1();
+        timeoutIssued_ = true;
+        if (onHelloTimeout) onHelloTimeout();
         return true;
     }
 
     void reset() {
         started_ = false;
-        fallbackIssued_ = false;
+        timeoutIssued_ = false;
         session.reset();
     }
 
@@ -60,7 +63,7 @@ private:
     using Clock = std::chrono::steady_clock;
     Clock::time_point deadline_{};
     bool started_ = false;
-    bool fallbackIssued_ = false;
+    bool timeoutIssued_ = false;
 };
 
 /**

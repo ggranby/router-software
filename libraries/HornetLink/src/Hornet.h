@@ -10,7 +10,6 @@
  * - Boards:                    Panel (USB, RS-485 slave or debug text), BusMaster
  *
  * Start with docs/FIRST_PANEL.md. The protocol is described in docs/PROTOCOL_V2.md.
- * The v1 (DCS-BIOS address based) API stays available through <HornetLink.h>.
  */
 
 #pragma once

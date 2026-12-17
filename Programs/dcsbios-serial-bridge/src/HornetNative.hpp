@@ -17,8 +17,8 @@
  *  - decodeFrame           human-readable one-line decode for logs / sniffer view
  *  - LinkSession           one USB link speaking protocol v2 (panel or bus master)
  *
- * Wiring this into main.cpp (source selector, decoder view, settings UI) is
- * tracked in docs/DEVELOPER_GUIDE.md.
+ * main.cpp wires these to the UDP exporter (HornetNativeSource.hpp) and to
+ * one NativeLinkNegotiator per COM port (HornetNativeLink.hpp).
  */
 
 #include "HornetCatalog.h"
@@ -526,8 +526,9 @@ public:
     std::function<void(const std::string&)> log;
     SyncTracker* sync = nullptr;
 
-    /// Ask every node to identify itself. v1 firmware ignores this frame; if
-    /// no HELLO arrives within ~200 ms the caller falls back to the v1 ping.
+    /// Ask every node to identify itself. Nodes only answer when asked, so the
+    /// bridge repeats this until a v2 frame arrives (a board may still be
+    /// booting when the port opens).
     void start() {
         send(hn::ADDR_BROADCAST, hn::MSG_HELLO_REQUEST, nullptr, 0);
     }

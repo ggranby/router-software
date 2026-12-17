@@ -10,11 +10,13 @@
 
 using namespace Hornet;
 
-// ── Keypad: 4 rows x 3 columns; ESP32 adds two rows for extra buttons ──────
+// ── Keypad: 4 rows x 3 columns; ESP32 adds rows and a column for extra buttons
 #if defined(ESP32)
 // GPIO34-39 are input-only; encoder contacts there require external pull-ups.
+// GPIO0 is the 4th column: it is only read (with pull-up), so boot is not
+// affected, but holding the BOOT button reads as every key in that column.
 const uint8_t ROWS[] = {18, 19, 21, 22, 16, 17};
-const uint8_t COLS[] = {23, 25, 26};
+const uint8_t COLS[] = {23, 25, 26, 0};
 #else
 const uint8_t ROWS[] = {22, 23, 24, 25};
 const uint8_t COLS[] = {26, 27, 28};
@@ -38,17 +40,17 @@ Button keyEnt(UFC::KeyEnt, keypad.key(3, 2));
 #if defined(ESP32)
 Button os1(UFC::Os1, keypad.key(4, 0));
 Button os2(UFC::Os2, 2);
-Button os3(UFC::Os3, 4);
+Button os3(UFC::Os3, keypad.key(0, 3));
 Button os4(UFC::Os4, 5);
 Button os5(UFC::Os5, 12);
 Button ap(UFC::Ap, 13);
 Button iff(UFC::Iff, 14);
 Button tcn(UFC::Tcn, 15);
-Button ils(UFC::Ils, 32);
+Button ils(UFC::Ils, keypad.key(1, 3));
 Button dl(UFC::Dl, keypad.key(4, 1));
 Button bcn(UFC::Bcn, 27);
 Button onOff(UFC::Onoff, keypad.key(4, 2));
-Switch adf(UFC::Adf, 33, none, keypad.key(5, 0));
+Switch adf(UFC::Adf, keypad.key(2, 3), none, keypad.key(5, 0));
 #else
 Button os1(UFC::Os1, 30);
 Button os2(UFC::Os2, 31);
@@ -66,9 +68,16 @@ Switch adf(UFC::Adf, 42, none, 43);                 // ADF1 / OFF / ADF2
 #endif
 
 // ── Knobs ─────────────────────────────────────────────────────────────────
+#if defined(ESP32)
+// The ESP32 has no A1/A2, and A0/A3 (GPIO36/39) carry an encoder here.
+Pot comm1Vol(UFC::Comm1Vol, A4);   // GPIO32
+Pot comm2Vol(UFC::Comm2Vol, A5);   // GPIO33
+Pot brightness(UFC::Brt, A10);     // GPIO4 (ADC2: fine without Wi-Fi)
+#else
 Pot comm1Vol(UFC::Comm1Vol, A0);
 Pot comm2Vol(UFC::Comm2Vol, A1);
 Pot brightness(UFC::Brt, A2);
+#endif
 #if defined(ESP32)
 Encoder comm1Channel(UFC::Comm1Channel, 34, 35); // external pull-ups required
 Encoder comm2Channel(UFC::Comm2Channel, 36, 39); // external pull-ups required

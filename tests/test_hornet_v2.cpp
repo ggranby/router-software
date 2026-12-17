@@ -679,12 +679,13 @@ void nativeTests() {
         EXPECT_EQ(callbacks, 3);
     });
 
-    addTest(s, "Native link reset permits v1 fallback after a v2 reconnect", []() {
+    addTest(s, "Native link reset re-arms the HELLO timeout after a reconnect", []() {
         NativeLinkNegotiator link;
-        int fallbacks = 0;
+        int timeouts = 0;
         int writes = 0;
+        link.helloWindow = std::chrono::milliseconds(50);
         link.session.write = [&](const uint8_t*, size_t) { ++writes; };
-        link.fallbackToV1 = [&]() { ++fallbacks; };
+        link.onHelloTimeout = [&]() { ++timeouts; };
 
         link.start();
         EXPECT_EQ(writes, 1);
@@ -703,9 +704,10 @@ void nativeTests() {
         EXPECT_EQ(writes, 2);
         EXPECT_TRUE(!link.v2Confirmed());
         EXPECT_TRUE(link.session.nodes().empty());
-        std::this_thread::sleep_for(std::chrono::milliseconds(210));
+        std::this_thread::sleep_for(std::chrono::milliseconds(60));
         EXPECT_TRUE(link.poll());
-        EXPECT_EQ(fallbacks, 1);
+        EXPECT_EQ(timeouts, 1);
+        EXPECT_TRUE(!link.poll()); // reported once per start()
     });
 
     addTest(s, "Sync tracker lists cockpit/DCS differences (DCS wins)", []() {

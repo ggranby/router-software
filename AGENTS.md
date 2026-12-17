@@ -19,17 +19,16 @@ router-software/
 ├── catalog/                   # Canonical source-of-truth JSON specifications
 │   ├── fa18c.json             # F/A-18C cockpit controls and device mappings
 │   └── protocol_v2.json       # Protocol v2 message IDs, wire limits, enums
-├── libraries/HornetLink/      # Arduino library (Protocol v1 and v2)
+├── libraries/HornetLink/      # Arduino library (Hornet.h, protocol v2)
 │   ├── library.properties     # Arduino library metadata
 │   └── src/                   # C++ headers and implementations
 │       ├── generated/         # Code generated from catalog/ (DO NOT EDIT)
 │       └── protocol/          # Low-level COBS, framing, and node/master state machines
-├── sketches/                  # Example Arduino sketches (Protocol v1 and v2)
+├── sketches/                  # Example Arduino sketches (v2_*)
 ├── Programs/
 │   ├── dcsbios-serial-bridge/ # Windows C++ GUI bridge application
-│   │   ├── src/               # Bridge sources (protocols, sources, UI)
-│   │   ├── lua/               # DCS export Lua scripts
-│   │   └── templates/         # Default panel subscription templates
+│   │   ├── src/               # Bridge sources (native exporter source, v2 link, UI)
+│   │   └── lua/               # DCS export Lua scripts
 │   └── tools/                 # Python code generation and utility scripts
 ├── tests/                     # C++ unit tests, fuzz tests, test framework
 │   ├── arduino_stub/          # Minimal Arduino.h mock for portable C++ testing
@@ -46,6 +45,7 @@ router-software/
 - **Zero Heap Allocation:** No dynamic memory allocation (`malloc`, `free`, `new`, `delete`, `std::vector`, `std::string`) in firmware libraries or sketches.
 - **No Virtual Destructors on Base Classes:** Use `protected: ~Base() = default;` instead of `virtual ~Base()`. Virtual destructors pull `operator delete` and heap runtime into AVR binaries.
 - **No CTAD:** Do not use C++17 Class Template Argument Deduction in library headers.
+- **Arduino macros:** The cores define `bit()`, `bitRead()`, `bitSet()`, `bitClear()`, `min()`, `max()` and others as function-like macros. Never use these names for library members; the test stub defines the `bit*` ones so the unit tests catch it.
 - **Platform Agnostic:** Sketches and library headers must build across `arduino:avr:leonardo`, `arduino:avr:mega`, `esp32:esp32:esp32`, and `arduino:mbed_giga:giga`.
 
 ### 2.2 Code Generation Pipeline
@@ -89,6 +89,7 @@ ctest --test-dir build-tests --output-on-failure
 cd Programs/dcsbios-serial-bridge
 x86_64-w64-mingw32-g++-posix -std=c++17 -municode -mwindows \
   -DUNICODE -D_UNICODE -DWIN32_LEAN_AND_MEAN -DNOMINMAX \
+  -I../../libraries/HornetLink/src \
   -Wall -Wextra -Werror -Wno-unknown-pragmas \
   src/main.cpp -o hornet-link.exe -static \
   -lws2_32 -lshlwapi -lcomdlg32
@@ -115,7 +116,6 @@ arduino-cli compile --libraries libraries --fqbn arduino:avr:mega sketches/v2_bu
 
 - `REFERENCE.md` — Complete file-by-file inventory, condensation log, and full Arduino library function reference.
 - `docs/ARCHITECTURE.md` — High-level architecture, data flow diagrams, simulator interfaces.
-- `docs/PROTOCOL_REFERENCE.md` — Protocol v1 wire formats, DCS-BIOS frames, handshake, and RS-485 sub-bus specification.
 - `docs/PROTOCOL_V2.md` — Protocol v2 (Hornet-native) framing, bus scheduling, COBS, and addressing.
 - `docs/DEVELOPER_GUIDE.md` — Engineering status, future backlog, and architectural goals.
-- `docs/FIRMWARE_GUIDE.md` — Hardware wiring, board selection, and sketch deployment.
+- `docs/FIRST_PANEL.md` — Writing, wiring and flashing a panel with `Hornet.h`.

@@ -24,15 +24,13 @@ are bounds-checked and fuzzed in CI:
 
 | Input | Source | Exposure |
 |---|---|---|
-| DCS-BIOS UDP export | Multicast `239.255.50.10:5010` | Socket is bound to **all interfaces** (`INADDR_ANY`), so any host on the LAN can send export frames. Use a host firewall if the PC is on an untrusted network. |
-| Hornet Link Lua export | UDP `127.0.0.1:42002` | Loopback only. |
-| DCS-BIOS TCP stream | `127.0.0.1:7778` | Loopback only. |
-| Device handshake and import lines | USB/serial devices | Any connected device. |
-| `device_profiles.json`, `templates/panels.json`, control reference JSON | Files beside the executable | Local user. |
+| Hornet-native exporter state | UDP `127.0.0.1:42003` | Loopback only. Datagrams without the `HLN 2` header are dropped; unknown ids and malformed lines are skipped. |
+| Protocol v2 frames | USB/serial devices | Any connected device. Frames are length-limited, COBS-framed and CRC-checked. |
 
-Import commands from devices are forwarded to DCS-BIOS on `127.0.0.1:7778`.
-They are restricted to printable ASCII identifier/action/value tokens, but
-any connected device can operate cockpit controls; this is by design.
+Inputs from devices are checked against the control catalogue (known id,
+allowed action, value in range) before they are sent to the exporter on
+`127.0.0.1:42004`; anything else gets a NACK. Any connected device can still
+operate cockpit controls; this is by design.
 
 Release binaries are not code-signed yet. Verify downloads against the
 `SHA256SUMS.txt` published with each release.

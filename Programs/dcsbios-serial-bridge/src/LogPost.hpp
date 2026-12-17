@@ -18,7 +18,7 @@
 #include <string>
 #include <windows.h>
 
-namespace dcsbios {
+namespace hornet_link {
 
 /// Window message carrying a heap-allocated std::wstring* log line in LPARAM.
 constexpr UINT kLogMessage = WM_APP + 1;
@@ -52,4 +52,4 @@ inline void DrainLogMessages(HWND hwnd) {
     }
 }
 
-} // namespace dcsbios
+} // namespace hornet_link

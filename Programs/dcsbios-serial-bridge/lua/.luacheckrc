@@ -8,7 +8,6 @@ globals = {
     "LuaExportActivityNextEvent",
     "LuaExportAfterNextFrame",
     "LuaExportBeforeNextFrame",
-    "ExportReceiveData",
 }
 
 -- Provided by the DCS export environment.

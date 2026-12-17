@@ -20,7 +20,7 @@
 #if defined(ESP32)
   #include <Esp.h>
 #endif
-#if defined(__AVR__) || defined(ARDUINO_GIGA)
+#if defined(__AVR__)
   #include <EEPROM.h>
 #endif
 
@@ -253,7 +253,16 @@ private:
 #if defined(ESP32)
         const uint64_t mac = ESP.getEfuseMac();
         for (uint8_t i = 0; i < 8; i++) boardId_[i] = static_cast<uint8_t>(mac >> (8 * i));
-#elif defined(__AVR__) || defined(ARDUINO_GIGA)
+#elif defined(ARDUINO_GIGA)
+        // STM32H747 96-bit unique device ID (UID_BASE, RM0399). The Giga
+        // core has no EEPROM library, and this id never changes.
+        const volatile uint32_t* uid = reinterpret_cast<const volatile uint32_t*>(0x1FF1E800UL);
+        const uint32_t lo = uid[0] ^ uid[2], hi = uid[1];
+        for (uint8_t i = 0; i < 4; i++) {
+            boardId_[i] = static_cast<uint8_t>(lo >> (8 * i));
+            boardId_[i + 4] = static_cast<uint8_t>(hi >> (8 * i));
+        }
+#elif defined(__AVR__)
         const uint8_t magic = EEPROM.read(0);
         if (magic == 0xA5) {
             for (uint8_t i = 0; i < 8; i++) boardId_[i] = EEPROM.read(static_cast<int>(i + 1));
@@ -443,7 +452,16 @@ private:
 #if defined(ESP32)
         const uint64_t mac = ESP.getEfuseMac();
         for (uint8_t i = 0; i < 8; i++) boardId_[i] = static_cast<uint8_t>(mac >> (8 * i));
-#elif defined(__AVR__) || defined(ARDUINO_GIGA)
+#elif defined(ARDUINO_GIGA)
+        // STM32H747 96-bit unique device ID (UID_BASE, RM0399). The Giga
+        // core has no EEPROM library, and this id never changes.
+        const volatile uint32_t* uid = reinterpret_cast<const volatile uint32_t*>(0x1FF1E800UL);
+        const uint32_t lo = uid[0] ^ uid[2], hi = uid[1];
+        for (uint8_t i = 0; i < 4; i++) {
+            boardId_[i] = static_cast<uint8_t>(lo >> (8 * i));
+            boardId_[i + 4] = static_cast<uint8_t>(hi >> (8 * i));
+        }
+#elif defined(__AVR__)
         const uint8_t magic = EEPROM.read(0);
         if (magic == 0xA5) {
             for (uint8_t i = 0; i < 8; i++) boardId_[i] = EEPROM.read(static_cast<int>(i + 1));

@@ -16,3 +16,11 @@ inline int analogRead(uint8_t) { return 0; }
 inline void analogWrite(uint8_t, uint8_t) {}
 inline void delayMicroseconds(unsigned int) {}
 inline void shiftOut(uint8_t, uint8_t, uint8_t, uint8_t) {}
+
+// The real Arduino cores define these as function-like macros. Keep them here
+// so a library member named bit(), bitRead() etc. fails in the unit tests
+// instead of only in the arduino-cli job.
+#define bit(b) (1UL << (b))
+#define bitRead(value, b) (((value) >> (b)) & 0x01)
+#define bitSet(value, b) ((value) |= (1UL << (b)))
+#define bitClear(value, b) ((value) &= ~(1UL << (b)))

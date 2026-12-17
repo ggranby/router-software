@@ -29,7 +29,7 @@
 
 namespace Hornet {
 
-// Contacts can be given as a pin number or as a DigitalIn (shiftIn.bit(3), none, ...).
+// Contacts can be given as a pin number or as a DigitalIn (shiftIn.pin(3), none, ...).
 inline DigitalIn toIn(DigitalIn d) { return d; }
 inline DigitalIn toIn(int boardPin) { return pin(static_cast<uint8_t>(boardPin)); }
 
