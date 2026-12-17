@@ -109,7 +109,7 @@ The wiring is only the second argument. Swapping it is a one-line change:
 
 ```cpp
 Switch masterArm(MasterArm::MasterArm, 4);                  // direct pin
-Switch masterArm(MasterArm::MasterArm, shiftIn.bit(12));    // 74HC165 chain
+Switch masterArm(MasterArm::MasterArm, shiftIn.pin(12));    // 74HC165 chain
 Switch masterArm(MasterArm::MasterArm, expander.pin(3));    // MCP23017 (HornetMcp23017.h)
 Switch masterArm(MasterArm::MasterArm, keypad.key(2, 1));   // switch matrix
 Switch masterArm(MasterArm::MasterArm, mux.contact(7));     // CD4067 multiplexer
