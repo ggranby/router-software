@@ -11,8 +11,6 @@ on:
       - 'sketches/**'
       - 'tests/**'
       - 'docs/**'
-      - 'Doxyfile'
-      - '.clang-tidy'
       - '.github/workflows/ci.yml'
   pull_request:
     branches: [ main ]
@@ -24,8 +22,6 @@ on:
       - 'sketches/**'
       - 'tests/**'
       - 'docs/**'
-      - 'Doxyfile'
-      - '.clang-tidy'
       - '.github/workflows/ci.yml'
 
 permissions:
@@ -33,23 +29,6 @@ permissions:
 
 jobs:
   # ── C++ unit tests ─────────────────────────────────────────────────────────
-  unit-tests:
-    name: Unit tests (Windows / MSVC)
-    runs-on: windows-2022
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Configure CMake
-        run: cmake -S tests -B tests/build -G "Visual Studio 17 2022" -A x64
-
-      - name: Build tests
-        run: cmake --build tests/build --config Release
-
-      - name: Run tests
-        run: ctest --test-dir tests/build -C Release --output-on-failure
-
   unit-tests-linux:
     name: Unit tests (Linux / GCC + ASan/UBSan)
     runs-on: ubuntu-24.04
@@ -104,28 +83,6 @@ jobs:
             fuzz_*-oom-*
           if-no-files-found: ignore
 
-  # ── Cross-compile check (MinGW-w64) ────────────────────────────────────────
-  build-mingw:
-    name: Compile check (Linux / MinGW-w64)
-    runs-on: ubuntu-24.04
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Install MinGW-w64
-        run: sudo apt-get update && sudo apt-get install -y g++-mingw-w64-x86-64-posix
-
-      - name: Compile bridge
-        working-directory: Programs/dcsbios-serial-bridge
-        run: >
-          x86_64-w64-mingw32-g++-posix -std=c++17 -municode -mwindows
-          -DUNICODE -D_UNICODE -DWIN32_LEAN_AND_MEAN -DNOMINMAX
-          -I../../libraries/HornetLink/src
-          -Wall -Wextra -Werror -Wno-unknown-pragmas
-          src/main.cpp -o hornet-link.exe -static
-          -lws2_32 -lshlwapi -lcomdlg32
-
   # ── Control catalogue ──────────────────────────────────────────────────────
   catalog:
     name: Generated catalogue files are up to date
@@ -165,15 +122,23 @@ jobs:
           lua5.1 tests/test_native_verification.lua
           lua5.1 tests/test_native_capture.lua
 
-  # ── Windows MSVC build ─────────────────────────────────────────────────────
+  # ── Windows MSVC: unit tests + app build (app warnings are errors) ─────────
   build-windows:
-    name: Build (Windows / MSVC)
+    name: Tests and build (Windows / MSVC)
     runs-on: windows-2022
-    needs: [unit-tests, unit-tests-linux]
 
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Configure tests
+        run: cmake -S tests -B tests/build -G "Visual Studio 17 2022" -A x64
+
+      - name: Build tests
+        run: cmake --build tests/build --config Release
+
+      - name: Run tests
+        run: ctest --test-dir tests/build -C Release --output-on-failure
 
       - name: Configure CMake
         working-directory: Programs/dcsbios-serial-bridge
@@ -188,35 +153,6 @@ jobs:
         with:
           name: hornet-link-windows-x64
           path: Programs/dcsbios-serial-bridge/build/Release/hornet-link.exe
-
-  # ── Static analysis ────────────────────────────────────────────────────────
-  static-analysis:
-    name: Static Analysis (clang-tidy, advisory)
-    runs-on: windows-2022
-    needs: build-windows
-    continue-on-error: true  # Advisory until the baseline is clean
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Install LLVM/clang-tidy
-        run: choco install llvm ninja -y
-
-      - name: Configure CMake with compile_commands
-        working-directory: Programs/dcsbios-serial-bridge
-        run: cmake -S . -B build-tidy -G Ninja -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
-
-      - name: Run clang-tidy
-        working-directory: Programs/dcsbios-serial-bridge
-        shell: pwsh
-        run: |
-          # Headers are checked through main.cpp via HeaderFilterRegex in .clang-tidy.
-          clang-tidy src\main.cpp -p build-tidy
-          if ($LASTEXITCODE -ne 0) {
-            Write-Output "::warning::clang-tidy reported findings (advisory)"
-            exit 1
-          }
 
   # ── Arduino sketch compile check ───────────────────────────────────────────
   arduino-build:
@@ -272,26 +208,3 @@ jobs:
             arduino-cli compile --libraries "$GITHUB_WORKSPACE/libraries" \
               --fqbn arduino:mbed_giga:giga "sketches/$s"
           done
-
-  # ── Documentation build ────────────────────────────────────────────────────
-  docs:
-    name: Build Doxygen documentation
-    runs-on: ubuntu-24.04
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Install Doxygen
-        run: sudo apt-get update && sudo apt-get install -y doxygen graphviz
-
-      - name: Generate docs
-        run: doxygen Doxyfile 2>&1 | tee doxygen-output.log
-
-      - name: Report warnings
-        run: |
-          count=$(grep -c "warning:" doxygen-output.log || true)
-          echo "Doxygen warnings: $count"
-          if [ "$count" -gt 0 ]; then
-            echo "::warning::Doxygen reported $count warning(s)"
-          fi

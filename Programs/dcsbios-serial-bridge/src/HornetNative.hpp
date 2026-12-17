@@ -538,8 +538,8 @@ public:
     void reset() {
         dec_.reset();
         dec_.counters = {};
-        std::fill(lastInputSeq_, lastInputSeq_ + 256, 0);
-        std::fill(lastInputMs_, lastInputMs_ + 256, 0);
+        std::fill(lastInputSeq_, lastInputSeq_ + 256, uint8_t{0});
+        std::fill(lastInputMs_, lastInputMs_ + 256, uint32_t{0});
         nodes_.clear();
         seq_ = 0;
         mode_ = hn::MODE_SIM;

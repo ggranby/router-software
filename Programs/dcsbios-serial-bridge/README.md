@@ -58,26 +58,6 @@ Release package contents currently include:
 - `README.md`
 - `LICENSE` (when available)
 
-## Optional Dear ImGui Prototype
-
-The current production UI is Win32. An optional Dear ImGui prototype target is
-available for migration work.
-
-```bat
-setup-imgui.cmd
-cmake -S . -B build -DHORNET_LINK_ENABLE_IMGUI=ON
-cmake --build build --config Release --target hornet-link-imgui
-```
-
-Or via helper:
-
-```bat
-quick-start.cmd --imgui
-```
-
-ImGui prototype output:
-- `build/Release/hornet-link-imgui.exe`
-
 ## Runtime defaults
 
 - Exporter state on UDP `127.0.0.1:42003`, inputs to `127.0.0.1:42004` (loopback only)
@@ -89,5 +69,4 @@ ImGui prototype output:
 - `--autostart` starts bridging as soon as the window opens
 - `--ports=3,4,5` preloads COM port list
 - `--dry-run` receives exporter data and logs it without opening COM ports
-- `--imgui` (quick-start only) builds/launches the optional Dear ImGui prototype target
 - positional argument `3` is treated as legacy single COM selection compatibility

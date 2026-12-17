@@ -104,8 +104,8 @@ cmake -S . -B build
 cmake --build build --config Release
 ```
 
-The executable is `build/Release/hornet-link.exe`. The optional ImGui prototype
-is not the production UI and requires the separately provisioned ImGui source.
+The executable is `build/Release/hornet-link.exe`. MSVC builds it with `/W4 /WX`,
+so a new warning fails the build.
 
 ### Build and run C++ tests
 
@@ -145,17 +145,17 @@ Hardware and simulator integration scenarios are described in
 `.github/workflows/ci.yml` runs on changes to sources, tests, docs, and CI
 configuration:
 
-| Job | Purpose | Blocking |
-|---|---|---|
-| `unit-tests` | Tests on Windows / MSVC | Yes |
-| `unit-tests-linux` | Tests on Linux / GCC with ASan + UBSan | Yes |
-| `fuzz` | Each libFuzzer target for 60 s; crash inputs uploaded as artifacts | Yes |
-| `build-mingw` | MinGW-w64 cross-compile of the bridge with `-Werror` | Yes |
-| `lua-lint` | `luacheck` on the Lua exporter (`lua/.luacheckrc`) | Yes |
-| `build-windows` | MSVC Release build and artifact; needs both test jobs | Yes |
-| `static-analysis` | `clang-tidy` with the root `.clang-tidy` | Advisory |
-| `arduino-build` | `sketches/v2_*` for Leonardo, Mega 2560, ESP32 and Giga R1 | Yes |
-| `docs` | Doxygen from the root `Doxyfile`; warning count reported | Advisory |
+| Job | Purpose |
+|---|---|
+| `unit-tests-linux` | Tests on Linux / GCC with ASan + UBSan |
+| `fuzz` | Each libFuzzer target for 60 s; crash inputs uploaded as artifacts |
+| `catalog` | Generated files match `catalog/`; capture/crosswalk Python tests |
+| `lua-lint` | `luacheck` on the Lua scripts, plus the Lua capture tests |
+| `build-windows` | Tests on MSVC, then the app's Release build with `/WX`, uploaded as an artifact |
+| `arduino-build` | `sketches/v2_*` for Leonardo, Mega 2560, ESP32 and Giga R1 |
+
+Every job blocks a merge when it fails. `.clang-tidy` is kept for editors and
+local runs; it is no longer a CI job.
 
 Third-party actions are pinned by commit SHA and kept current by Dependabot.
 
@@ -182,7 +182,7 @@ in `.github/workflows/ci.yml`.
 
 | Component | Supported | Verified in CI |
 |---|---|---|
-| Bridge OS | Windows 10/11 x64 | Build only (MSVC, MinGW) |
+| Bridge OS | Windows 10/11 x64 | Build only (MSVC) |
 | Bridge toolchain | MSVC 2022 (VS 17), CMake ≥ 3.20 | Yes |
 | Core headers / tests | MSVC, GCC, Clang (C++17) | Yes |
 | Firmware boards | Arduino Mega 2560, Pro Micro (Leonardo), ESP32, Arduino Giga R1 | Compile only |

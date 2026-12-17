@@ -15,7 +15,6 @@ router-software/
 ├── CHANGELOG.md               # Version history and unreleased changes
 ├── LICENSE                    # CC BY-NC-SA 4.0 license text
 ├── SECURITY.md                # Security vulnerability reporting policy
-├── Doxyfile                   # Doxygen configuration for C++ API documentation
 ├── catalog/                   # Canonical source-of-truth JSON specifications
 │   ├── fa18c.json             # F/A-18C cockpit controls and device mappings
 │   └── protocol_v2.json       # Protocol v2 message IDs, wire limits, enums
@@ -67,7 +66,7 @@ router-software/
 - C++17 application compiled with MSVC (Visual Studio 17 2022 on Windows) or cross-compiled with MinGW-w64 GCC on Linux.
 - Windows CI job is pinned to `windows-2022`.
 - Input validation: Treat all serial, network, and file input as untrusted. Strictly bounds-check all buffer lengths, frame sizes, and subscription indices.
-- Clang-tidy static analysis is currently advisory in CI (`continue-on-error: true`).
+- MSVC builds the app with `/W4 /WX`: a new warning fails CI. `.clang-tidy` is for local use; it is not run in CI.
 
 ### 2.4 Build Artifacts
 - Never commit build output (`build/`, `build-tests/`, `build-fuzz/`, `tests/build/`, `.exe`, `.o`, `.a`).
@@ -84,7 +83,8 @@ cmake --build build-tests --parallel
 ctest --test-dir build-tests --output-on-failure
 ```
 
-### 3.2 MinGW Cross-Compile Verification (Linux)
+### 3.2 MinGW Cross-Compile Check (Linux, local only)
+CI builds the app with MSVC `/WX`. Without Windows, this catches most of the same problems:
 ```bash
 cd Programs/dcsbios-serial-bridge
 x86_64-w64-mingw32-g++-posix -std=c++17 -municode -mwindows \

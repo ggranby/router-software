@@ -5,8 +5,6 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-option(HORNET_LINK_ENABLE_IMGUI "Build optional Dear ImGui UI prototype target" OFF)
-
 add_executable(hornet-link WIN32
     src/main.cpp
     src/HornetNative.hpp
@@ -45,53 +43,10 @@ target_link_libraries(hornet-link PRIVATE
 )
 
 if(MSVC)
+    # /WX: warnings are errors (this replaces the MinGW -Werror CI job).
     # /sdl: extra security checks; /guard:cf + /CETCOMPAT: control-flow hardening.
-    target_compile_options(hornet-link PRIVATE /W4 /permissive- /utf-8 /sdl /guard:cf)
+    target_compile_options(hornet-link PRIVATE /W4 /WX /permissive- /utf-8 /sdl /guard:cf)
     target_link_options(hornet-link PRIVATE /guard:cf /DYNAMICBASE /NXCOMPAT /CETCOMPAT)
-endif()
-
-if(HORNET_LINK_ENABLE_IMGUI)
-    set(IMGUI_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/imgui")
-    if(NOT EXISTS "${IMGUI_DIR}/imgui.h")
-        message(FATAL_ERROR
-            "HORNET_LINK_ENABLE_IMGUI=ON but Dear ImGui was not found at ${IMGUI_DIR}. "
-            "Run setup-imgui.cmd in this folder first.")
-    endif()
-
-    add_executable(hornet-link-imgui WIN32
-        src/main_imgui.cpp
-        ${IMGUI_DIR}/imgui.cpp
-        ${IMGUI_DIR}/imgui_draw.cpp
-        ${IMGUI_DIR}/imgui_tables.cpp
-        ${IMGUI_DIR}/imgui_widgets.cpp
-        ${IMGUI_DIR}/backends/imgui_impl_win32.cpp
-        ${IMGUI_DIR}/backends/imgui_impl_dx11.cpp
-    )
-
-    set_target_properties(hornet-link-imgui PROPERTIES
-        OUTPUT_NAME "hornet-link-imgui"
-    )
-
-    target_include_directories(hornet-link-imgui PRIVATE
-        ${IMGUI_DIR}
-        ${IMGUI_DIR}/backends
-    )
-
-    target_compile_definitions(hornet-link-imgui PRIVATE
-        UNICODE
-        _UNICODE
-        WIN32_LEAN_AND_MEAN
-        NOMINMAX
-    )
-
-    target_link_libraries(hornet-link-imgui PRIVATE
-        d3d11
-        dxgi
-    )
-
-    if(MSVC)
-        target_compile_options(hornet-link-imgui PRIVATE /W4 /permissive-)
-    endif()
 endif()
 
 # Install + CPack packaging (ZIP by default; NSIS optional when available)
