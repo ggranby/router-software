@@ -65,6 +65,7 @@ void addTest(TestSuite* suite, const std::string& name, std::function<void()> fn
     } while (0)
 
 // Suites defined in other translation units.
+void registerV1Tests();
 void registerCoreTests();
 void registerProfileStoreTests();
 void registerHornetV2Tests();
