@@ -9,18 +9,11 @@ option(HORNET_LINK_ENABLE_IMGUI "Build optional Dear ImGui UI prototype target" 
 
 add_executable(hornet-link WIN32
     src/main.cpp
-    src/BiosProtocol.hpp
-    src/ControlDatabase.hpp
-    src/DeviceRegistry.hpp
-    src/SimSource.hpp
-    src/DcsBiosSource.hpp
-    src/DcsDirectSource.hpp
-    src/HornetNativeSource.hpp
+    src/HornetNative.hpp
     src/HornetNativeLink.hpp
-    src/ReplayFileSource.hpp
-    src/MsfsSource.hpp
-    src/ProfileStore.hpp
-    src/RS485ProtocolSpec.hpp
+    src/HornetNativeSource.hpp
+    src/LogPost.hpp
+    src/TextConv.hpp
 )
 
 target_include_directories(hornet-link PRIVATE

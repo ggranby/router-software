@@ -15,7 +15,7 @@
 #include <string>
 #include <windows.h>
 
-namespace dcsbios {
+namespace hornet_link {
 
 /// Convert UTF-8 text to UTF-16. Returns an empty string on failure.
 inline std::wstring Utf8ToWide(const std::string& utf8) {
@@ -39,4 +39,4 @@ inline std::string WideToUtf8(const std::wstring& wide) {
     return out;
 }
 
-} // namespace dcsbios
+} // namespace hornet_link

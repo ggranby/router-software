@@ -1,30 +1,24 @@
 /**
  * @file main.cpp
- * @brief DCS-BIOS Serial Bridge — Win32 application entry point and bridge controller.
+ * @brief Hornet Link — Win32 application entry point and bridge controller.
  *
  * @details
- * Receives the DCS-BIOS export stream (UDP multicast 239.255.50.10:5010, or
- * optionally TCP 127.0.0.1:7778), decodes it into an in-memory 64 KB state
- * map, and dispatches compressed delta frames to all connected COM-port devices.
+ * Receives cockpit state from the Hornet-native DCS exporter
+ * (HornetLinkNative.lua, UDP 127.0.0.1:42003) into a CatalogState keyed by
+ * catalogue id, and sends it to panels on COM ports using protocol v2
+ * (COBS + CRC frames, see docs/PROTOCOL_V2.md). Each link may be a single USB
+ * panel or an RS-485 bus master with slaves behind it; nodes subscribe to the
+ * controls they need and only those are sent.
  *
- * Each device undergoes an optional 3-way handshake on connect to negotiate:
- *   - RS-485 topology role (standalone / master / slave)
- *   - Subscription list — which address words the device wants to receive
- *   - Bidirectional flag — whether the device can send import commands to DCS
- *
- * Import commands received from bidirectional devices are forwarded to DCS via
- * UDP to `127.0.0.1:7778` in the standard DCS-BIOS plain-text format.
+ * Inputs from panels are validated against the catalogue, acknowledged, and
+ * forwarded to the exporter on UDP 127.0.0.1:42004 as text lines.
  *
  * ### Threading model
  * | Thread | Responsibility |
  * |--------|----------------|
  * | UI thread (WndProc) | Win32 message loop, user interaction |
- * | Worker thread (RunLoop) | UDP/TCP receive, ExportParser, OnFrameSync dispatch |
- * | ReadDeviceThread (one per bidir port) | Serial read, ImportLineParser |
- *
- * OnFrameSync() is called synchronously from RunLoop() on the worker thread.
- * The BiosStateMap and dirty-address list are only ever accessed from the
- * worker thread, so no additional locking is needed for those structures.
+ * | Source worker (HornetNativeSource) | UDP receive, datagram parse, state dispatch |
+ * | ReadPortThread (one per COM port) | Serial read, LinkSession (ACK/NACK, inputs) |
  *
  * @copyright Copyright 2016-2026 Hornet Link contributors.
  *            Licensed under the Apache License, Version 2.0.
@@ -37,17 +31,9 @@
 #include <commdlg.h>
 #include <shellapi.h>
 
-#include "BiosProtocol.hpp"
-#include "ControlDatabase.hpp"
-#include "DeviceRegistry.hpp"
-#include "SimSource.hpp"
-#include "DcsBiosSource.hpp"
-#include "DcsDirectSource.hpp"
+#include "HornetNativeLink.hpp"
 #include "HornetNativeSource.hpp"
-#include "ReplayFileSource.hpp"
-#include "MsfsSource.hpp"
-#include "ProfileStore.hpp"
-#include "RS485ProtocolSpec.hpp"
+#include "LogPost.hpp"
 
 // Set by CMake from project(VERSION); "dev" for ad-hoc builds.
 #ifndef HORNET_LINK_VERSION
@@ -60,8 +46,8 @@
 
 #include <algorithm>
 #include <atomic>
-#include <cctype>
 #include <chrono>
+#include <cstdio>
 #include <cwctype>
 #include <filesystem>
 #include <fstream>
@@ -72,8 +58,6 @@
 #include <sstream>
 #include <string>
 #include <thread>
-#include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -83,26 +67,15 @@
 
 namespace {
 
-using namespace dcsbios;
+using namespace hornet_link;
 
 // ─── Window message and control IDs ──────────────────────────────────────────
-constexpr int kUdpPort   = 5010;
-constexpr int kTcpPort   = 7778;
-
-/// Maximum bytes consumed from the network in a single recv() call.
-constexpr int    kExportDatagramMaxBytes = 4096;
-/// Legacy alias kept for readability at call sites.
-constexpr int    kBufferSize = kExportDatagramMaxBytes;
 
 /// After the bridge starts, state-change logging is suppressed for this long
-/// so the operator does not see the initial flood of cockpit-initialisation
-/// writes that DCS emits while loading a mission. 15 seconds is empirically
-/// long enough for the FA-18C cockpit to reach a stable state on most systems.
+/// so the operator does not see the burst of cockpit-initialisation values
+/// that arrives while a mission loads.
 constexpr auto   kLogStartupSettleWindow = std::chrono::seconds(15);
 
-/// Timeout applied to recv() / recvfrom() so the RunLoop can check running_
-/// even when no export data is arriving (e.g. while DCS is in the menu).
-constexpr DWORD  kSocketReceiveTimeoutMs = 5000;
 constexpr int kHotkeyId  = 1;
 constexpr int kBridgeStoppedMessage = WM_APP + 2;
 constexpr UINT_PTR kLogFlushTimer = 42;
@@ -130,8 +103,10 @@ constexpr UINT_PTR kControlRawGauges        = 1012;
 constexpr UINT_PTR kControlLogDiagnostics   = 1013; ///< Transport Diagnostics log channel checkbox
 constexpr UINT_PTR kControlCapture          = 1014; ///< Start / Stop stream-to-disk capture button
 constexpr UINT_PTR kControlModeSimBtn       = 1015; ///< "Sim" mode toolbar button
-constexpr UINT_PTR kControlModePreflightBtn = 1016; ///< "Preflight" mode toolbar button
+constexpr UINT_PTR kControlModeLampTestBtn  = 1016; ///< "Lamp Test" mode toolbar button
 constexpr UINT_PTR kControlModeMainBtn      = 1017; ///< "Maintenance" mode toolbar button
+constexpr UINT_PTR kControlModeWiringBtn    = 1018; ///< "Wiring Test" mode toolbar button
+constexpr UINT_PTR kControlNodes            = 1019; ///< "Show Nodes" button
 
 // ─── Dark-theme colours ───────────────────────────────────────────────────────
 constexpr COLORREF kColorBg        = RGB(26,  28,  34);
@@ -141,31 +116,17 @@ constexpr COLORREF kColorTextMuted = RGB(155, 165, 180);
 constexpr COLORREF kColorInputBg   = RGB(35,  38,  46);
 constexpr COLORREF kColorButtonBg  = RGB(30,  33,  40);
 
-// ─── Bridge mode + source type enums ─────────────────────────────────────────
+// ─── Bridge mode ──────────────────────────────────────────────────────────────
 
 /**
- * @brief Hub operating mode, broadcast to all connected devices on change.
- *
- * Matches plan.md Phase 2 mode system.  The numeric values map to the
- * kModeValue* constants in RS485ProtocolSpec.hpp.
+ * @brief Hub operating mode, broadcast to every link as a protocol v2 MODE frame.
+ * Values are the protocol's MODE_* constants.
  */
 enum class BridgeMode : uint8_t {
-    Sim         = 0,  ///< Normal operation — import commands forwarded to simulator
-    Preflight   = 1,  ///< Switch states tracked; imports NOT forwarded to simulator
-    Maintenance = 2,  ///< Same as Preflight + diagnostic output enabled hub-wide
-};
-
-/**
- * @brief Which simulator data source to use for this session.
- *
- * Maps to the source selector combo box in the UI (plan.md Phase 1, item 7).
- */
-enum class SimSourceType {
-    DcsDirect,   ///< Hornet Link Lua export (primary, new)
-    DcsBiosUdp,  ///< DCS-BIOS UDP multicast (secondary, backward compat)
-    DcsBiosTcp,  ///< DCS-BIOS TCP stream (secondary, backward compat)
-    ReplayFile,  ///< Replay a recorded dcsbios_data.json file
-    Msfs,        ///< MSFS 2024 (stub — not yet implemented)
+    Sim         = hn::MODE_SIM,          ///< Live DCS data; inputs forwarded to DCS
+    LampTest    = hn::MODE_LAMP_TEST,    ///< All outputs on; inputs not forwarded
+    Maintenance = hn::MODE_MAINTENANCE,  ///< Panel self-check; DCS not required
+    WiringTest  = hn::MODE_WIRING_TEST,  ///< Inputs logged by name, not forwarded
 };
 
 // ─── Config / startup structs ─────────────────────────────────────────────────
@@ -177,16 +138,13 @@ enum class SimSourceType {
  * to BridgeController::Start(). Immutable for the lifetime of the session.
  */
 struct BridgeConfig {
-    SimSourceType sourceType     = SimSourceType::DcsDirect; ///< Which sim source to use
     BridgeMode    initialMode    = BridgeMode::Sim;           ///< Starting hub mode
-    bool dryRun           = false;    ///< True → parse frames but skip all serial writes
+    bool dryRun           = false;    ///< True → parse exporter data but open no COM ports
     bool logStateChanges  = false;    ///< True → emit state-change lines to the operator log
-    bool logRawKnobsDials = true;     ///< True → also log high-range pilot-actuated controls
-    bool logRawGauges     = false;    ///< True → also log read-only gauge outputs
-    bool logDiagnostics   = false;    ///< True → emit transport diagnostics (heartbeats, reconnects)
+    bool logRawKnobsDials = true;     ///< True → also log axis (potentiometer) controls
+    bool logRawGauges     = false;    ///< True → also log gauge outputs
+    bool logDiagnostics   = false;    ///< True → emit transport diagnostics and frame decodes
     std::vector<int> comPorts;        ///< Ordered list of COM port numbers to open
-    std::string jsonDir;              ///< DCS-BIOS JSON directory (auto-detected when empty)
-    std::wstring replayFilePath;      ///< Path to replay file (only used when sourceType=ReplayFile)
 };
 
 /**
@@ -198,7 +156,6 @@ struct BridgeConfig {
 struct StartupOptions {
     bool autoStart = false;    ///< True → call Start() immediately after window creation
     bool dryRun    = false;    ///< Pre-check the dry-run checkbox
-    std::optional<bool>             forceUdp; ///< Override the mode combo (true=UDP, false=TCP)
     std::optional<std::vector<int>> ports;    ///< Pre-fill the COM ports field
 };
 
@@ -272,8 +229,6 @@ StartupOptions ParseStartupOptions() {
         std::wstring arg = argv[i];
         if (arg == L"--autostart") { opt.autoStart = true; continue; }
         if (arg == L"--dry-run")   { opt.dryRun    = true; continue; }
-        if (arg == L"--udp")       { opt.forceUdp  = true; continue; }
-        if (arg == L"--tcp")       { opt.forceUdp  = false; continue; }
         if (StartsWithI(arg, L"--ports=")) {
             opt.ports = ParsePorts(arg.substr(8)); continue;
         }
@@ -314,13 +269,6 @@ static void LoadSavedConfig(StartupOptions& opts) {
         auto p = ParsePorts(buf);
         if (!p.empty()) opts.ports = std::move(p);
     }
-
-    if (!opts.forceUdp.has_value()) {
-        int src = GetPrivateProfileIntW(kIniSection, L"source", -1, ini.c_str());
-        if (src == 1) opts.forceUdp = true;  // DCS-BIOS UDP
-        if (src == 2) opts.forceUdp = false; // DCS-BIOS TCP
-        // 0 (DcsDirect) and other values leave forceUdp unset so the combo default wins
-    }
 }
 
 /**
@@ -331,9 +279,6 @@ static void SaveCurrentConfig(const BridgeConfig& cfg) {
     std::wstring ini = GetConfigFilePath();
     WritePrivateProfileStringW(kIniSection, L"ports",
         JoinPorts(cfg.comPorts).c_str(), ini.c_str());
-    wchar_t srcBuf[8] = {};
-    swprintf_s(srcBuf, L"%d", static_cast<int>(cfg.sourceType));
-    WritePrivateProfileStringW(kIniSection, L"source", srcBuf, ini.c_str());
 }
 
 std::vector<int> DetectAvailableComPorts() {
@@ -384,78 +329,6 @@ bool ConfigureSerialPort(HANDLE h) {
     ct.WriteTotalTimeoutMultiplier= 0;
     ct.WriteTotalTimeoutConstant  = 50;
     return SetCommTimeouts(h, &ct) == TRUE;
-}
-
-// Search for DCS-BIOS JSON control-reference directory near the executable.
-/**
- * @brief Locate the DCS-BIOS JSON control-reference directory.
- *
- * @details
- * Searches the following locations in order and returns the first path that
- * exists and contains at least one `.json` file:
- *
- * 1. `%USERPROFILE%\Saved Games\DCS\Scripts\DCS-BIOS\doc\json`
- * 2. Same with `DCS.openbeta` and `DCS.openalpha` variants
- * 3. `json\` relative to the executable directory
- * 4. Several `..\..\Scripts\DCS-BIOS\doc\json` depth variants relative to the
- *    executable (covers development tree layouts)
- *
- * @return UTF-8 path string, or an empty string if no suitable directory is found.
- */
-static std::string FindJsonDir() {
-    /// Return true when @p dir exists and contains at least one `.json` file.
-    auto hasJsonFiles = [](const std::wstring& dir) {
-        WIN32_FIND_DATAW findData = {};
-        std::wstring pattern = dir + L"\\*.json";
-        HANDLE h = FindFirstFileW(pattern.c_str(), &findData);
-        if (h == INVALID_HANDLE_VALUE) return false;
-        FindClose(h);
-        return true;
-    };
-
-    /// Convert a wide-character Windows path to a UTF-8 std::string.
-    auto toUtf8 = [](const std::wstring& path) -> std::string {
-        int n = WideCharToMultiByte(CP_UTF8, 0, path.c_str(), -1, nullptr, 0, nullptr, nullptr);
-        if (n <= 1) return {};
-        std::string result(static_cast<size_t>(n - 1), '\0');
-        WideCharToMultiByte(CP_UTF8, 0, path.c_str(), -1, result.data(), n, nullptr, nullptr);
-        return result;
-    };
-
-    std::vector<std::wstring> candidates;
-
-    wchar_t userProfile[MAX_PATH] = {};
-    if (GetEnvironmentVariableW(L"USERPROFILE", userProfile, MAX_PATH) > 0) {
-        candidates.push_back(std::wstring(userProfile) + L"\\Saved Games\\DCS\\Scripts\\DCS-BIOS\\doc\\json");
-        candidates.push_back(std::wstring(userProfile) + L"\\Saved Games\\DCS.openbeta\\Scripts\\DCS-BIOS\\doc\\json");
-        candidates.push_back(std::wstring(userProfile) + L"\\Saved Games\\DCS.openalpha\\Scripts\\DCS-BIOS\\doc\\json");
-    }
-
-    wchar_t exePath[MAX_PATH] = {};
-    GetModuleFileNameW(nullptr, exePath, MAX_PATH);
-    std::wstring dir = exePath;
-    auto slash = dir.rfind(L'\\');
-    if (slash != std::wstring::npos) dir = dir.substr(0, slash);
-
-    const std::vector<std::wstring> suffixes = {
-        L"\\json",
-        L"\\..\\..\\Scripts\\DCS-BIOS\\doc\\json",
-        L"\\..\\..\\..\\Scripts\\DCS-BIOS\\doc\\json",
-        L"\\..\\..\\..\\..\\Scripts\\DCS-BIOS\\doc\\json",
-    };
-    for (const auto& suffix : suffixes) {
-        wchar_t buf[MAX_PATH] = {};
-        if (PathCanonicalizeW(buf, (dir + suffix).c_str())) {
-            candidates.push_back(buf);
-        }
-    }
-
-    for (const auto& candidate : candidates) {
-        if (GetFileAttributesW(candidate.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
-        if (!hasJsonFiles(candidate)) continue;
-        return toUtf8(candidate);
-    }
-    return {};
 }
 
 // ─── OnlineAverage ────────────────────────────────────────────────────────────
@@ -510,66 +383,55 @@ private:
 // ─── BridgeController ─────────────────────────────────────────────────────────
 
 /**
- * @brief Core orchestrator that wires together the network, serial ports,
- *        and protocol layers for one bridge session.
+ * @brief Runs one bridge session: the Hornet-native exporter on one side and
+ *        protocol v2 COM ports on the other.
  *
  * @details
  * Lifecycle:
- * 1. Construct with the parent HWND (used for PostLog() and stop notification).
+ * 1. Construct with the parent HWND (used for PostLog()).
  * 2. Call Start() with a fully populated BridgeConfig. Returns false on error.
- * 3. The worker thread (RunLoop()) starts and drives the receive/dispatch loop.
- * 4. Call Stop() (or let the destructor do it) to cleanly tear down all threads
- *    and release resources.
+ * 3. HornetNativeSource receives HornetLinkNative.lua datagrams on
+ *    127.0.0.1:42003 and calls OnFrameSync() on its worker thread.
+ * 4. One read thread per COM port feeds bytes into that port's LinkSession,
+ *    which answers with ACK/NACK frames and reports validated inputs. Inputs
+ *    are sent to DCS on 127.0.0.1:42004.
+ * 5. Call Stop() (or let the destructor do it) to tear everything down.
  *
- * ### Internal threading
+ * ### Threading
  * | Thread | Created by | Runs |
  * |--------|-----------|------|
- * | Worker (RunLoop) | Start() | Network recv → ExportParser → OnFrameSync |
- * | ReadDeviceThread | OpenSerialPorts() | One per bidir port |
+ * | Source worker | HornetNativeSource::connect() | UDP recv → CatalogState → OnFrameSync |
+ * | ReadPortThread | OpenSerialPorts() | One per COM port: serial read → LinkSession |
  *
- * OnFrameSync() is called synchronously on the worker thread. BiosStateMap
- * and the dirty-address vector are only accessed from that thread.
- *
- * @thread_safety
- * Start(), Stop(), IsRunning(), and GetDispatchMetrics() may be called from
- * the UI thread while the worker thread is running. Internal access to shared
- * sockets and port handles is protected by resourceMutex_.
+ * A LinkSession is not thread-safe, so every call into one (feed, sendState,
+ * setMode, nodes) holds that port's mutex. The CatalogState is only touched on
+ * the source worker thread.
  */
 class BridgeController {
 public:
     /**
-     * @brief Immutable snapshot of dispatch timing metrics.
-     *
-     * Returned by GetDispatchMetrics() for display in the status bar. All
-     * values are in microseconds unless stated otherwise.
+     * @brief Snapshot of dispatch timing metrics for the status bar.
+     * All values are in microseconds.
      */
     struct DispatchMetricsSnapshot {
-        uint64_t framesObserved         = 0; ///< Total frames processed since Start()
-        uint64_t framesWithSerialWrites  = 0; ///< Frames that produced at least one serial write
-        uint64_t avgDispatchUs           = 0; ///< Running mean frame dispatch latency (µs)
-        uint64_t maxDispatchUs           = 0; ///< Peak frame dispatch latency observed (µs)
-        uint64_t avgPortWriteUs          = 0; ///< Running mean per-port WriteFile() latency (µs)
-        uint64_t maxPortWriteUs          = 0; ///< Peak per-port WriteFile() latency observed (µs)
+        uint64_t framesObserved         = 0; ///< Exporter datagrams processed since Start()
+        uint64_t framesWithSerialWrites = 0; ///< Datagrams that produced at least one serial write
+        uint64_t avgDispatchUs          = 0; ///< Running mean time between datagrams (µs)
+        uint64_t maxDispatchUs          = 0; ///< Peak time between datagrams (µs)
+        uint64_t avgPortWriteUs         = 0; ///< Running mean per-port WriteFile() latency (µs)
+        uint64_t maxPortWriteUs         = 0; ///< Peak per-port WriteFile() latency (µs)
     };
 
-    /**
-     * @brief Construct a controller whose log messages go to @p hwnd.
-     * @param hwnd  Parent window that will receive kLogMessage and kBridgeStoppedMessage.
-     */
     explicit BridgeController(HWND hwnd) : hwnd_(hwnd) {}
-
-    /// Stop the session and release all resources. Safe to call if never started.
     ~BridgeController() { Stop(); }
 
+    BridgeController(const BridgeController&) = delete;
+    BridgeController& operator=(const BridgeController&) = delete;
+
     /**
-     * @brief Start a bridge session with the given configuration.
-     *
-     * Initialises WinSock, loads the control database, opens and handshakes
-     * all COM ports, sets up the import socket, and starts the worker thread.
-     *
-     * @param config  Session configuration (COM ports, UDP/TCP mode, logging flags, …).
-     * @return True on success; false if WSAStartup fails, no ports could be opened,
-     *         or the session is already running.
+     * @brief Start a bridge session.
+     * @return True on success; false if no port could be opened, the UDP
+     *         ports could not be bound, or the session is already running.
      */
     bool Start(const BridgeConfig& config) {
         if (running_) return false;
@@ -580,161 +442,75 @@ public:
         }
 
         config_ = config;
-
-        // Load control reference JSON (optional — failure is non-fatal)
-        std::string jsonDir = config.jsonDir.empty() ? FindJsonDir() : config.jsonDir;
-        if (!jsonDir.empty()) {
-            size_t n = controlDb_.load(jsonDir, "FA-18C_hornet");
-            loadedControlCount_ = n;
-            if (n > 0) {
-                std::wstringstream m;
-                m << L"Control database (FA-18C_hornet): " << n << L" controls loaded.";
-                PostLog(hwnd_, m.str());
-            } else {
-                PostLog(hwnd_, L"Control database: no JSON found (state-change labels disabled).");
-            }
-            if (!controlDb_.lastError().empty()) {
-                PostLog(hwnd_, L"Control database warning: " + Utf8ToWide(controlDb_.lastError()));
-            }
-        } else {
-            loadedControlCount_ = 0;
-            PostLog(hwnd_, L"Control database path not found (state-change labels disabled).");
-        }
-
-        logStateChanges_ = config.logStateChanges;
-        logStateChangesPrimed_ = false;
-        lastLoggedValues_.clear();
+        liveLogChanges_.store(config.logStateChanges,    std::memory_order_relaxed);
+        liveLogRawKnobs_.store(config.logRawKnobsDials,  std::memory_order_relaxed);
+        liveLogRawGauges_.store(config.logRawGauges,     std::memory_order_relaxed);
+        liveLogDiagnostics_.store(config.logDiagnostics, std::memory_order_relaxed);
         logStateChangesArmedAt_ = std::chrono::steady_clock::now() + kLogStartupSettleWindow;
         logStateChangesArmedNoticeSent_ = false;
-        // Initialise live-update atomics from the startup config
-        liveLogChanges_.store(config.logStateChanges,   std::memory_order_relaxed);
-        liveLogRawKnobs_.store(config.logRawKnobsDials, std::memory_order_relaxed);
-        liveLogRawGauges_.store(config.logRawGauges,    std::memory_order_relaxed);
-        liveLogDiagnostics_.store(config.logDiagnostics, std::memory_order_relaxed);
-
         currentMode_ = config.initialMode;
-
-        // Create the sim source based on the operator's selection
-        switch (config.sourceType) {
-        case SimSourceType::DcsDirect:
-            source_ = std::make_unique<DcsDirectSource>();
-            break;
-        case SimSourceType::DcsBiosTcp:
-            source_ = std::make_unique<DcsBiosSource>(DcsBiosSource::Mode::Tcp);
-            break;
-        case SimSourceType::ReplayFile:
-            source_ = std::make_unique<ReplayFileSource>(config.replayFilePath);
-            break;
-        case SimSourceType::Msfs:
-            source_ = std::make_unique<MsfsSource>();
-            break;
-        case SimSourceType::DcsBiosUdp:
-        default:
-            source_ = std::make_unique<DcsBiosSource>(DcsBiosSource::Mode::Udp);
-            break;
-        }
-
-        // Wire the frame-sync callback
-        source_->onFrameSync = [this](const std::vector<uint16_t>& dirty) {
-            OnFrameSync(dirty);
-        };
-
-        if (!OpenSerialPorts()) {
-            source_.reset();
-            return false;
-        }
-
-        if (!source_->connect(stateMap_, hwnd_)) {
-            source_.reset();
-            CleanupResources();
-            return false;
-        }
-
-        running_ = true;
-        startedAt_ = std::chrono::steady_clock::now();
         firstFrameNoticeSent_ = false;
+        lastHeaderLogged_ = {};
         frameCounter_ = 0;
         dispatchFramesWithWrites_ = 0;
         dispatchMetrics_.reset();
         portWriteMetrics_.reset();
+        haveLastFrameTime_ = false;
+
+        source_ = std::make_unique<hornet_native::HornetNativeSource>();
+        source_->log = [this](const std::string& line) { PostLog(hwnd_, Utf8ToWide(line)); };
+        source_->onFrameSync = [this](const hornet_native::DatagramHeader& header,
+                                      const std::vector<uint16_t>& dirty) {
+            OnFrameSync(header, dirty);
+        };
+
+        running_ = true;
+        startedAt_ = std::chrono::steady_clock::now();
+
+        if (!OpenSerialPorts() || !source_->connect()) {
+            Teardown();
+            return false;
+        }
+
         PostStartupReadinessSummary();
         PostLog(hwnd_, L"Bridge started.");
         return true;
     }
 
-    /**
-     * @brief Stop the bridge session and release all resources.
-     *
-     * Signals the worker thread to exit, joins all threads, closes all COM
-     * port handles, and shuts down WinSock. Safe to call multiple times and
-     * from the destructor.
-     */
+    /// Stop the session and release all resources. Safe to call repeatedly.
     void Stop() {
-        bool hadWork = running_ || !ports_.empty();
-        running_ = false;
-        if (source_) { source_->disconnect(); source_.reset(); }
-        for (auto& serialPort : ports_) {
-            serialPort->readRunning = false;
-            if (serialPort->readThread.joinable()) serialPort->readThread.join();
-        }
-        CleanupResources();
+        const bool hadWork = running_ || !ports_.empty();
+        Teardown();
         if (hadWork) PostLog(hwnd_, L"Bridge stopped.");
     }
 
-    /// @return True when the worker thread is actively running.
     bool IsRunning() const { return running_; }
 
-    /**
-     * @brief Update per-channel logging flags while the session is running.
-     *
-     * Safe to call from the UI thread at any time. Each flag is stored in a
-     * separate atomic so the worker thread sees the change on its next frame
-     * without any locking.
-     *
-     * @param logChanges      Emit control state-change lines.
-     * @param logRawKnobs     Include high-range knob/dial outputs in change lines.
-     * @param logRawGauges    Include read-only gauge outputs in change lines.
-     * @param logDiagnostics  Emit transport diagnostics (heartbeats, reconnects).
-     */
+    /// Update the log channels while running (UI thread).
     void SetLoggingFlags(bool logChanges, bool logRawKnobs, bool logRawGauges, bool logDiagnostics) {
-        liveLogChanges_.store(logChanges,    std::memory_order_relaxed);
-        liveLogRawKnobs_.store(logRawKnobs,  std::memory_order_relaxed);
-        liveLogRawGauges_.store(logRawGauges, std::memory_order_relaxed);
+        liveLogChanges_.store(logChanges,         std::memory_order_relaxed);
+        liveLogRawKnobs_.store(logRawKnobs,       std::memory_order_relaxed);
+        liveLogRawGauges_.store(logRawGauges,     std::memory_order_relaxed);
         liveLogDiagnostics_.store(logDiagnostics, std::memory_order_relaxed);
     }
 
     /**
-     * @brief Change the hub operating mode and broadcast to all connected devices.
+     * @brief Broadcast a protocol v2 MODE frame to every link.
      *
-     * Sends the mode frame `0xAA 0xDE 0xAD 0x04 [mode]` to every open serial
-     * port.  In Preflight and Maintenance modes, import commands from hardware
-     * are captured but NOT forwarded to the simulator.
-     *
-     * Safe to call from the UI thread while the bridge is running.
-     *
-     * @param mode  New operating mode.
+     * Inputs are only forwarded to DCS in Sim mode; in Wiring Test mode each
+     * input is logged by name instead. LinkSession enforces both.
      */
     void SetMode(BridgeMode mode) {
         currentMode_ = mode;
-        BroadcastModeFrame(mode);
-        std::wstring modeStr;
-        switch (mode) {
-        case BridgeMode::Sim:         modeStr = L"Sim";         break;
-        case BridgeMode::Preflight:   modeStr = L"Preflight";   break;
-        case BridgeMode::Maintenance: modeStr = L"Maintenance"; break;
+        for (auto& port : ports_) {
+            std::lock_guard<std::mutex> lock(port->mutex);
+            port->link.session.setMode(static_cast<uint8_t>(mode));
         }
-        PostLog(hwnd_, L"Hub mode set to: " + modeStr);
+        PostLog(hwnd_, std::wstring(L"Hub mode set to: ") + ModeToText(mode));
     }
 
-    /// @return Current operating mode (may be called from the UI thread).
     BridgeMode GetMode() const { return currentMode_; }
 
-    /**
-     * @brief Return a snapshot of the current dispatch timing metrics.
-     *
-     * Safe to call from the UI thread while the worker thread is running —
-     * each field is read from a separate atomic variable.
-     */
     DispatchMetricsSnapshot GetDispatchMetrics() const {
         return DispatchMetricsSnapshot{
             dispatchMetrics_.count.load(),
@@ -746,105 +522,121 @@ public:
         };
     }
 
+    /// Log every link and the nodes behind it (UI thread).
+    void LogNodeSummary() {
+        if (ports_.empty()) {
+            PostLog(hwnd_, L"No COM ports open.");
+            return;
+        }
+        for (auto& port : ports_) {
+            std::lock_guard<std::mutex> lock(port->mutex);
+            std::wstringstream head;
+            head << L"COM" << port->comPort << L": "
+                 << (port->link.v2Confirmed() ? L"protocol v2" : L"no v2 reply yet");
+            const auto& c = port->link.session.counters();
+            head << L" (frames " << c.frames << L", CRC errors " << c.crcErrors << L")";
+            PostLog(hwnd_, head.str());
+            for (const auto& kv : port->link.session.nodes()) {
+                const auto& node = kv.second;
+                std::wstringstream m;
+                m << L"  " << Utf8ToWide(hornet_native::addressName(node.address)) << L" ";
+                m << (node.haveHello ? Utf8ToWide(node.hello.name) : std::wstring(L"(no HELLO)"));
+                m << (node.online ? L"" : L" [offline]");
+                if (node.catalogMismatch) m << L" [catalogue mismatch]";
+                PostLog(hwnd_, m.str());
+            }
+        }
+    }
+
     /**
-     * @brief Run an in-process self-test using synthetic protocol data.
+     * @brief In-process self-test of the native path with synthetic data.
      *
-     * @details
-     * Exercises the ExportParser (sync detection, write record application,
-     * dirty-word tracking) and ImportLineParser (line reassembly, field
-     * parsing) with hardcoded byte sequences. Results are posted to the log
-     * as `PASS` / `FAIL` lines. Runs synchronously on the calling thread.
+     * Parses an exporter datagram, encodes it as STATE frames and decodes them
+     * back, and checks input validation and the exporter input line.
      */
     void RunSelfTest() {
+        using namespace hornet_native;
         PostLog(hwnd_, L"--- Self-Test Begin ---");
-
-        BiosStateMap testMap;
-        dcsbios::ExportParser testParser(testMap);
-        int syncCount = 0;
-        testParser.onFrameSync = [&]() { ++syncCount; };
-
-        // Synthetic stream: sync + write addr=0x0100 len=4 (two words).
-        // A UDP datagram contains one full frame, so flushFrame() completes it.
-        const uint8_t stream[] = {
-            0x55, 0x55, 0x55, 0x55,
-            0x00, 0x01,  // addr = 0x0100
-            0x04, 0x00,  // len  = 4 bytes
-            0x01, 0x00,  // word @ 0x0100 = 1
-            0x02, 0x00,  // word @ 0x0102 = 2
-        };
-        testParser.processBytes(stream, sizeof(stream));
-        testParser.flushFrame();
-        auto dirty = testMap.takeDirty();
-
         bool pass = true;
         auto fail = [&](const wchar_t* msg) { PostLog(hwnd_, msg); pass = false; };
-        if (syncCount < 1)                      fail(L"  FAIL: no sync frame detected.");
-        if (dirty.size() != 2)                  fail(L"  FAIL: expected 2 dirty words.");
-        if (testMap.readWord(0x0100) != 0x0001) fail(L"  FAIL: word at 0x0100 wrong.");
-        if (testMap.readWord(0x0102) != 0x0002) fail(L"  FAIL: word at 0x0102 wrong.");
 
-        // Test import line parser
-        ImportLineParser lp;
-        ImportCommand got;
-        bool gotCmd = false;
-        lp.onCommand = [&](const ImportCommand& c) { got = c; gotCmd = true; };
-        const uint8_t line[] = "UFC_COMM1_CHANNEL_SELECT SET_STATE 3\n";
-        lp.processBytes(line, sizeof(line) - 1);
-        if (!gotCmd || got.identifier != "UFC_COMM1_CHANNEL_SELECT"
-                    || got.action     != "SET_STATE"
-                    || got.value      != "3") {
-            fail(L"  FAIL: import line parser produced wrong result.");
+        Hornet::ControlInfo sw{};
+        if (!Hornet::findControlByName("MASTER_ARM.MASTER_ARM", sw)) {
+            fail(L"  FAIL: MASTER_ARM.MASTER_ARM missing from the catalogue.");
+        } else {
+            char head[64];
+            std::snprintf(head, sizeof(head), "HLN 2 0x%08X FA-18C_hornet 1 1\n",
+                          static_cast<unsigned>(Hornet::kCatalogHash));
+            char line[16];
+            std::snprintf(line, sizeof(line), "%04X=1\n", static_cast<unsigned>(sw.id));
+            CatalogState state;
+            DatagramHeader header;
+            ParseStats stats;
+            if (parseExporterDatagram(std::string(head) + line, state, header, stats) != ParseResult::Ok)
+                fail(L"  FAIL: exporter datagram was not accepted.");
+            else if (!state.get(sw.id) || state.get(sw.id)->number != 1)
+                fail(L"  FAIL: exporter datagram did not update the state.");
+
+            uint8_t seq = 0;
+            const auto frames = buildStateFrames(state, {sw.id}, hn::ADDR_BROADCAST, seq);
+            hn::FrameDecoder decoder;
+            int decoded = 0;
+            for (const auto& f : frames)
+                for (uint8_t b : f)
+                    if (decoder.feed(b) == hn::FrameDecoder::Result::Frame) ++decoded;
+            if (decoded != 1) fail(L"  FAIL: STATE frame did not decode back.");
+
+            hn::InputRecord in;
+            in.id = sw.id;
+            in.action = hn::ACTION_SET_POSITION;
+            in.arg = 1;
+            if (validateInput(in) != 0) fail(L"  FAIL: valid input was refused.");
+            in.arg = 200;
+            if (validateInput(in) == 0) fail(L"  FAIL: out-of-range input was accepted.");
         }
 
         PostLog(hwnd_, pass ? L"  PASS: all checks passed." : L"  Some checks FAILED — see above.");
         PostLog(hwnd_, L"--- Self-Test End ---");
     }
 
+    static const wchar_t* ModeToText(BridgeMode mode) {
+        switch (mode) {
+        case BridgeMode::Sim:         return L"Sim";
+        case BridgeMode::LampTest:    return L"Lamp Test";
+        case BridgeMode::Maintenance: return L"Maintenance";
+        case BridgeMode::WiringTest:  return L"Wiring Test";
+        }
+        return L"Unknown";
+    }
+
 private:
-    // ── Per-device record ────────────────────────────────────────────────────
-
-    /**
-     * @brief Runtime record for one open COM port connection.
-     *
-     * Owns the Win32 HANDLE, the negotiated device metadata, the optional
-     * read thread for bidirectional ports, and the import-line parser.
-     * Non-copyable because of the Win32 HANDLE and std::thread members.
-     */
+    /// One open COM port speaking protocol v2.
     struct SerialPort {
-        int              comPort    = 0;                      ///< COM port number (e.g. 10 for COM10)
-        HANDLE           handle     = INVALID_HANDLE_VALUE;   ///< Win32 file handle to the COM port
-        DeviceInfo       info;                                 ///< Negotiated device metadata
-        std::thread      readThread;                           ///< Read thread (bidir ports only)
-        ImportLineParser importParser;                         ///< Accumulates import command lines
-        std::atomic<bool> readRunning{false};                  ///< Set to false to signal the read thread to exit
+        int comPort = 0;
+        HANDLE handle = INVALID_HANDLE_VALUE;
+        hornet_native::NativeLinkNegotiator link; ///< Guarded by mutex
+        std::mutex mutex;
+        std::thread readThread;
+        std::atomic<bool> readRunning{false};
+        bool helloTimeoutLogged = false; ///< Read thread only
 
-        SerialPort()                             = default;
-        SerialPort(const SerialPort&)            = delete;
+        SerialPort() = default;
+        SerialPort(const SerialPort&) = delete;
         SerialPort& operator=(const SerialPort&) = delete;
     };
 
-    // ── Open serial ports + handshake ────────────────────────────────────────
+    // ── Serial ports ─────────────────────────────────────────────────────────
 
-    /**
-     * @brief Open and configure all COM ports listed in config_.comPorts.
-     *
-     * For each port: CreateFileW → ConfigureSerialPort → PerformHandshake.
-     * Ports that fail to open or configure are skipped with a log message.
-     * If the device reports bidirectional capability a ReadDeviceThread is started.
-     *
-     * @return True if at least one port was opened successfully; false otherwise.
-     */
     bool OpenSerialPorts() {
         if (config_.dryRun) {
-            PostLog(hwnd_, L"Dry-run: serial writes disabled (state machine active).");
+            PostLog(hwnd_, L"Dry-run: COM ports not opened (exporter data is still parsed and logged).");
             return true;
         }
-        bool openedAny = false;
         for (int comPort : config_.comPorts) {
             wchar_t path[32] = {};
             swprintf_s(path, L"\\\\.\\COM%d", comPort);
             HANDLE portHandle = CreateFileW(path, GENERIC_READ | GENERIC_WRITE,
-                                   0, nullptr, OPEN_EXISTING, 0, nullptr);
+                                            0, nullptr, OPEN_EXISTING, 0, nullptr);
             if (portHandle == INVALID_HANDLE_VALUE) {
                 std::wstringstream m;
                 m << L"Failed to open COM" << comPort << L" (err " << GetLastError() << L").";
@@ -858,541 +650,309 @@ private:
                 CloseHandle(portHandle);
                 continue;
             }
-            auto newPort = std::make_unique<SerialPort>();
-            newPort->comPort      = comPort;
-            newPort->handle       = portHandle;
-            newPort->info.comPort = "COM" + std::to_string(comPort);
-
-            PerformHandshake(*newPort);
-
-            if (newPort->info.bidir) {
-                newPort->readRunning = true;
-                SerialPort* rawPtr   = newPort.get();
-                newPort->readThread  = std::thread(&BridgeController::ReadDeviceThread, this, rawPtr);
+            auto port = std::make_unique<SerialPort>();
+            port->comPort = comPort;
+            port->handle = portHandle;
+            WireLink(*port);
+            {
+                std::lock_guard<std::mutex> lock(port->mutex);
+                port->link.session.setMode(static_cast<uint8_t>(currentMode_.load()));
+                port->link.start();
             }
-            openedAny = true;
-            ports_.push_back(std::move(newPort));
+            port->readRunning = true;
+            port->readThread = std::thread(&BridgeController::ReadPortThread, this, port.get());
+            ports_.push_back(std::move(port));
         }
-        if (!openedAny) PostLog(hwnd_, L"No COM ports could be opened.");
-        return openedAny;
+        if (ports_.empty()) PostLog(hwnd_, L"No COM ports could be opened.");
+        return !ports_.empty();
     }
 
-    // ── Handshake ───────────────────────────────────────────────────────────
-
-    /**
-     * @brief Perform the 3-way capability handshake with the device on @p serialPort.
-     *
-     * @details
-     * Sends the 4-byte ping frame, then reads bytes with a 300 ms deadline
-     * into a HandshakeParser. On success: populates serialPort.info and sends
-     * the 4-byte ack frame. On timeout or parse failure: classifies the port
-     * as Legacy (full unfiltered stream, no bidirectional support).
-     *
-     * Serial timeouts are temporarily tightened during the handshake window
-     * and restored to normal read-interval mode afterwards.
-     *
-     * @param serialPort  The port record to interrogate; its info field is
-     *                    populated in place on return.
-     */
-    void PerformHandshake(SerialPort& serialPort) {
-        auto ping = HandshakeParser::pingFrame();
-        if (!WriteAll(serialPort.handle, ping.data(), ping.size())) {
-            std::wstringstream m;
-            m << L"COM" << serialPort.comPort << L": handshake ping write failed (err "
-              << GetLastError() << L").";
-            PostLog(hwnd_, m.str());
-        }
-
-        // Tighten timeouts for the handshake window to avoid stalling the
-        // open sequence for the full kHandshakeTimeout on a legacy device.
-        COMMTIMEOUTS ct = {};
-        ct.ReadTotalTimeoutConstant = 300;
-        ct.ReadIntervalTimeout      = 50;
-        SetCommTimeouts(serialPort.handle, &ct);
-
-        HandshakeParser parser;
-        uint8_t b = 0;
-        DWORD bytesRead = 0;
-        bool completed = false;
-        auto deadline = std::chrono::steady_clock::now() + dcsbios::kHandshakeTimeout;
-
-        while (std::chrono::steady_clock::now() < deadline && running_) {
-            bytesRead = 0;
-            if (ReadFile(serialPort.handle, &b, 1, &bytesRead, nullptr) && bytesRead == 1) {
-                auto r = parser.processByte(b);
-                if (r == HandshakeParser::Result::Complete) { completed = true; break; }
-                if (r == HandshakeParser::Result::Failed)   break;
-            }
-        }
-        ConfigureSerialPort(serialPort.handle);  // restore normal read-interval timeouts
-
-        if (completed) {
-            parser.populateDevice(serialPort.info);
-            auto ack = HandshakeParser::ackFrame();
-            if (!WriteAll(serialPort.handle, ack.data(), ack.size())) {
+    /// Connect a port's LinkSession callbacks to the serial handle, DCS and the log.
+    void WireLink(SerialPort& port) {
+        SerialPort* p = &port;
+        auto& session = port.link.session;
+        // Called with p->mutex held (every LinkSession call is made under it).
+        session.write = [this, p](const uint8_t* data, size_t size) {
+            const auto t0 = std::chrono::steady_clock::now();
+            const bool ok = WriteAll(p->handle, data, size);
+            portWriteMetrics_.update(static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - t0).count()));
+            if (!ok) {
                 std::wstringstream m;
-                m << L"COM" << serialPort.comPort << L": handshake ack write failed.";
+                m << L"Write failed on COM" << p->comPort << L".";
                 PostLog(hwnd_, m.str());
             }
+        };
+        session.onInput = [this, p](uint8_t src, const hn::InputRecord& r) {
+            const bool sent = source_ && source_->sendInput(r);
+            std::wstringstream m;
+            m << L"COM" << p->comPort << L" " << Utf8ToWide(hornet_native::addressName(src))
+              << L" \u2192 DCS: " << Utf8ToWide(hornet_native::describeInput(r));
+            if (!sent) m << L" (not sent)";
+            PostLog(hwnd_, m.str());
+        };
+        session.log = [this, p](const std::string& line) {
+            // Catalogue warnings and wiring-test lines always reach the
+            // operator; the per-frame decode is a diagnostics channel.
+            const bool important = line.rfind("WARNING", 0) == 0 || line.rfind("WIRING", 0) == 0;
+            if (!important && !liveLogDiagnostics_.load(std::memory_order_relaxed)) return;
+            std::wstringstream m;
+            m << L"COM" << p->comPort << L": " << Utf8ToWide(line);
+            PostLog(hwnd_, m.str());
+        };
+    }
 
-            std::wstring name = Utf8ToWide(serialPort.info.deviceName);
-            std::wstringstream m;
-            m << L"COM" << serialPort.comPort << L": ";
-            switch (serialPort.info.role) {
-            case DeviceRole::RS485Master: m << L"RS-485 Master"; break;
-            case DeviceRole::RS485Slave:  m << L"RS-485 Slave";  break;
-            default:                      m << L"Standalone";     break;
+    /**
+     * @brief Read thread for one COM port.
+     *
+     * Feeds received bytes into the LinkSession, and re-sends HELLO_REQUEST
+     * until a v2 frame arrives (the board may still be booting). The first
+     * timeout on a port is logged once.
+     */
+    void ReadPortThread(SerialPort* port) {
+        COMMTIMEOUTS ct = {};
+        ct.ReadIntervalTimeout        = 20;
+        ct.ReadTotalTimeoutMultiplier = 0;
+        ct.ReadTotalTimeoutConstant   = 100;
+        ct.WriteTotalTimeoutConstant  = 50;
+        SetCommTimeouts(port->handle, &ct);
+
+        std::vector<uint8_t> buf(512);
+        bool confirmedLogged = false;
+        while (port->readRunning) {
+            DWORD bytesRead = 0;
+            const BOOL ok = ReadFile(port->handle, buf.data(), static_cast<DWORD>(buf.size()),
+                                     &bytesRead, nullptr);
+            bool timedOut = false;
+            bool confirmed = false;
+            {
+                std::lock_guard<std::mutex> lock(port->mutex);
+                if (ok && bytesRead > 0) port->link.feed(buf.data(), bytesRead);
+                timedOut = port->link.poll();
+                if (timedOut) port->link.start(); // ask again
+                confirmed = port->link.v2Confirmed();
             }
-            if (!name.empty())              m << L" \"" << name << L"\"";
-            if (serialPort.info.bidir)      m << L" [bidir]";
-            if (serialPort.info.wantsAll)   m << L" [all channels]";
-            else m << L" [" << serialPort.info.subAddrs.size() << L" subscriptions]";
-            PostLog(hwnd_, m.str());
-        } else {
-            // No valid response within the handshake window — treat as legacy.
-            serialPort.info.role          = DeviceRole::Legacy;
-            serialPort.info.handshakeDone = true;
-            serialPort.info.wantsAll      = true;
-            serialPort.info.bidir         = false;
-            std::wstringstream m;
-            m << L"COM" << serialPort.comPort << L": Legacy (full stream, no handshake).";
-            PostLog(hwnd_, m.str());
+            if (timedOut && !port->helloTimeoutLogged) {
+                port->helloTimeoutLogged = true;
+                std::wstringstream m;
+                m << L"COM" << port->comPort
+                  << L": no protocol v2 reply yet. Is the board running Hornet.h firmware at 250000 baud? Still asking.";
+                PostLog(hwnd_, m.str());
+            }
+            if (confirmed && !confirmedLogged) {
+                confirmedLogged = true;
+                std::wstringstream m;
+                m << L"COM" << port->comPort << L": protocol v2 link up.";
+                PostLog(hwnd_, m.str());
+            }
+            if (!ok) {
+                const DWORD err = GetLastError();
+                std::wstringstream m;
+                m << L"COM" << port->comPort << L": read failed (err " << err << L"); port closed.";
+                PostLog(hwnd_, m.str());
+                break;
+            }
         }
     }
 
     void CloseSerialPorts() {
-        for (auto& serialPort : ports_) {
-            serialPort->readRunning = false;
-            if (serialPort->readThread.joinable()) serialPort->readThread.join();
-            if (serialPort->handle != INVALID_HANDLE_VALUE) {
-                CloseHandle(serialPort->handle);
-                serialPort->handle = INVALID_HANDLE_VALUE;
+        for (auto& port : ports_) {
+            port->readRunning = false;
+            if (port->readThread.joinable()) port->readThread.join();
+            if (port->handle != INVALID_HANDLE_VALUE) {
+                CloseHandle(port->handle);
+                port->handle = INVALID_HANDLE_VALUE;
             }
         }
         ports_.clear();
     }
 
-    // ── Import socket (device → DCS) — delegated to ISimSource ──────────────
-
-    void SendImportCommand(const ImportCommand& cmd) {
-        // In Preflight/Maintenance mode: capture import commands but do NOT
-        // forward to the simulator.  Full state-store routing is Phase 5.
-        if (currentMode_ != BridgeMode::Sim) return;
-        if (source_) source_->sendImport(cmd);
-    }
-
-    // ── Per-device read thread (bidirectional) ───────────────────────────────
-
     /**
-     * @brief Entry point for the read thread attached to a bidirectional device.
+     * @brief Stop every thread, then free what they used.
      *
-     * @details
-     * Runs until @p serialPort->readRunning is set to false. Reads raw bytes
-     * from the COM port with a 100 ms inter-character timeout, feeds them
-     * into the ImportLineParser, and forwards completed commands to DCS via
-     * SendImportCommand().
-     *
-     * Each forwarded command is also posted to the UI log (→ DCS direction).
-     *
-     * @param serialPort  Pointer to the owning SerialPort record. Lifetime is
-     *                    guaranteed to outlast the thread (Stop() joins before
-     *                    destroying the record).
+     * Read threads call into source_ (inputs) and the source thread walks
+     * ports_ (state), so both kinds of thread are joined before either the
+     * port list or the source is destroyed.
      */
-    void ReadDeviceThread(SerialPort* serialPort) {
-        COMMTIMEOUTS ct = {};
-        ct.ReadIntervalTimeout        = 100;
-        ct.ReadTotalTimeoutMultiplier = 0;
-        ct.ReadTotalTimeoutConstant   = 100;
-        SetCommTimeouts(serialPort->handle, &ct);
-
-        serialPort->importParser.onCommand = [this, serialPort](const ImportCommand& cmd) {
-            SendImportCommand(cmd);
-            std::wstring id  = Utf8ToWide(cmd.identifier);
-            std::wstring act = Utf8ToWide(cmd.action);
-            std::wstring val = Utf8ToWide(cmd.value);
-            std::wstringstream m;
-            m << L"COM" << serialPort->comPort << L" \u2192 DCS: " << id << L" " << act;
-            if (!val.empty()) m << L" " << val;
-            PostLog(hwnd_, m.str());
-        };
-
-        std::vector<uint8_t> readBuf(dcsbios::kImportLineMaxBytes);
-        while (serialPort->readRunning) {
-            DWORD bytesRead = 0;
-            if (ReadFile(serialPort->handle, readBuf.data(),
-                         static_cast<DWORD>(readBuf.size()), &bytesRead, nullptr) && bytesRead > 0)
-                serialPort->importParser.processBytes(readBuf.data(), bytesRead);
-        }
-    }
-
-    void CleanupResources() {
+    void Teardown() {
         std::lock_guard<std::mutex> lock(resourceMutex_);
-        CloseSerialPorts();
-    }
-
-    // ── Mode broadcast ────────────────────────────────────────────────────────
-
-    /**
-     * @brief Send the mode frame `0xAA 0xDE 0xAD 0x04 [mode]` to all devices.
-     *
-     * Each connected serial port receives the frame.  Devices that do not
-     * understand the mode frame will ignore the unrecognised bytes (legacy
-     * behaviour is gracefully preserved because legacy devices do not
-     * implement a command parser).
-     *
-     * @param mode  Hub mode to broadcast.
-     */
-    void BroadcastModeFrame(BridgeMode mode) {
-        const uint8_t frame[] = {
-            0xAA, 0xDE, 0xAD, 0x04,
-            static_cast<uint8_t>(mode)
-        };
-        for (auto& sp : ports_) {
-            if (sp->handle == INVALID_HANDLE_VALUE) continue;
-            if (!WriteAll(sp->handle, frame, sizeof(frame))) {
-                std::wstringstream m;
-                m << L"Mode frame write failed on COM" << sp->comPort << L".";
-                PostLog(hwnd_, m.str());
-            }
+        running_ = false;
+        for (auto& port : ports_) {
+            port->readRunning = false;
+            if (port->readThread.joinable()) port->readThread.join();
         }
+        if (source_) source_->disconnect();
+        CloseSerialPorts();
+        source_.reset();
     }
 
-    // ── Import socket (device → DCS) — now delegated to ISimSource ───────────
-    // (kept as stub for backward-compat call sites during refactor)
+    // ── Exporter data → panels ───────────────────────────────────────────────
 
-    /**
-     * @brief Called by ExportParser after every complete DCS-BIOS export frame.
-     *
-     * Orchestrates three sequential operations per frame:
-     *  1. Dispatch delta frames to all subscribed serial devices.
-     *  2. Update running dispatch and per-port write latency metrics.
-     *  3. Emit state-change log lines for controls whose value changed.
-     */
-    void OnFrameSync(const std::vector<uint16_t>& dirty) {
-        ++frameCounter_;
-        uint64_t fc = frameCounter_.load();
+    /// Called on the source worker thread for every accepted exporter datagram.
+    void OnFrameSync(const hornet_native::DatagramHeader& header, const std::vector<uint16_t>& dirty) {
+        const uint64_t fc = ++frameCounter_;
 
         if (!firstFrameNoticeSent_.exchange(true)) {
-            auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now() - startedAt_).count();
-            std::wstringstream firstFrameMsg;
-            firstFrameMsg << L"Source data check: first export frame received after "
-                          << elapsedMs << L" ms.";
-            PostLog(hwnd_, firstFrameMsg.str());
+            std::wstringstream m;
+            m << L"Exporter data: first datagram after " << elapsedMs << L" ms.";
+            PostLog(hwnd_, m.str());
         }
+        LogHeaderChanges(header);
 
-        uint64_t portWritesThisFrame = DispatchDeltaFrames(dirty);
-        UpdateDispatchMetrics(portWritesThisFrame);
+        const uint64_t writes = DispatchState(dirty);
+        UpdateDispatchMetrics(writes);
         LogStateChanges(dirty);
 
-        // Emit a progress heartbeat every 300 frames (~10 s at 30 fps),
-        // but only when the Transport Diagnostics channel is enabled.
-        if (liveLogDiagnostics_.load(std::memory_order_relaxed)) {
-            if (fc == 1 || fc % 300 == 0) {
-                std::wstringstream m;
-                m << (config_.dryRun ? L"Dry-run: " : L"Bridge: ")
-                  << fc << L" frames " << (config_.dryRun ? L"processed." : L"dispatched.");
-                PostLog(hwnd_, m.str());
-            }
-        }
-    }
-
-    /**
-     * @brief Send a delta frame to each device that subscribed to any of the dirty addresses.
-     *
-     * @param dirty  List of even byte addresses whose values changed this frame.
-     * @return Number of serial port write operations performed.
-     */
-    uint64_t DispatchDeltaFrames(const std::vector<uint16_t>& dirty) {
-        uint64_t portWritesThisFrame = 0;
-        if (config_.dryRun) return 0;
-
-        for (auto& serialPort : ports_) {
-            if (serialPort->handle == INVALID_HANDLE_VALUE) continue;
-            auto frame = BuildDeltaFrame(stateMap_, dirty, serialPort->info);
-            if (frame.empty()) continue;
-
-            auto writeStartedAt = std::chrono::steady_clock::now();
-            DWORD written = 0;
-            BOOL ok = WriteFile(serialPort->handle, frame.data(),
-                                static_cast<DWORD>(frame.size()), &written, nullptr);
-            auto writeFinishedAt = std::chrono::steady_clock::now();
-
-            uint64_t writeUs = static_cast<uint64_t>(
-                std::chrono::duration_cast<std::chrono::microseconds>(
-                    writeFinishedAt - writeStartedAt).count());
-            ++portWritesThisFrame;
-            portWriteMetrics_.update(writeUs);
-
-            if (!ok || written != static_cast<DWORD>(frame.size())) {
-                std::wstringstream m;
-                m << L"Write failed on COM" << serialPort->comPort << L".";
-                PostLog(hwnd_, m.str());
-            }
-        }
-        return portWritesThisFrame;
-    }
-
-    /**
-     * @brief Update the running dispatch latency metrics for this frame.
-     *
-     * @details
-     * Records total dispatch wall-clock time since the beginning of
-     * OnFrameSync() (i.e. including all serial writes for this frame) using
-     * the OnlineAverage tracker. The dispatch start time is captured at the
-     * top of UpdateDispatchMetrics() itself — this is fine because
-     * DispatchDeltaFrames() is called synchronously before this method.
-     *
-     * @param portWritesThisFrame  Number of serial write calls made this frame.
-     */
-    void UpdateDispatchMetrics(uint64_t portWritesThisFrame) {
-        // The dispatch timer starts when this method is called.  Because
-        // DispatchDeltaFrames() runs synchronously before this call, its
-        // contribution is already baked into the elapsed time we see here.
-        // This is intentional — we want to measure total frame processing
-        // latency, not just the time after writes complete.
-        auto now = std::chrono::steady_clock::now();
-        // Sentinel value: metrics only start after the first frame so the
-        // initial large gap (WSA startup → first frame) is excluded.
-        static thread_local std::chrono::steady_clock::time_point frameStart;
-        static thread_local bool firstFrame = true;
-        if (firstFrame) {
-            frameStart = now;
-            firstFrame = false;
-        }
-        uint64_t frameDispatchUs = static_cast<uint64_t>(
-            std::chrono::duration_cast<std::chrono::microseconds>(now - frameStart).count());
-        frameStart = now;
-        dispatchMetrics_.update(frameDispatchUs);
-
-        if (portWritesThisFrame > 0)
-            ++dispatchFramesWithWrites_;
-    }
-
-    /**
-     * @brief Emit operator log lines for controls whose value changed this frame.
-     *
-     * @details
-     * ### Startup settle window
-     * DCS emits a large burst of initialisation writes when a mission loads.
-     * To avoid flooding the log with these transient values, state-change
-     * logging is suppressed for @ref kLogStartupSettleWindow seconds after
-     * Start() is called. When the window expires the function seeds a
-     * baseline snapshot of every tracked control so the first real changes
-     * emit clean deltas rather than "everything changed at once" noise.
-     *
-     * ### Per-frame emission cap
-     * At most 20 change lines are emitted per frame. If more controls changed
-     * a summary `"... and N more changes."` line is appended instead.
-     *
-     * @param dirty  List of even byte addresses whose values changed this frame.
-     */
-    void LogStateChanges(const std::vector<uint16_t>& dirty) {
-        if (!liveLogChanges_.load(std::memory_order_relaxed) || controlDb_.empty()) return;
-
-        bool logRawKnobs  = liveLogRawKnobs_.load(std::memory_order_relaxed);
-        bool logRawGauges = liveLogRawGauges_.load(std::memory_order_relaxed);
-
-        bool loggingArmed = std::chrono::steady_clock::now() >= logStateChangesArmedAt_;
-        bool seededBaselineThisFrame = false;
-
-        if (loggingArmed && !logStateChangesArmedNoticeSent_) {
-            // Seed every eligible control from the fully-settled state map before
-            // emitting runtime changes. Without this, the first activity on a shared
-            // address word can dump every sibling control on that word because those
-            // identifiers have no baseline yet.
-            lastLoggedValues_.clear();
-            controlDb_.forEachControl([&](const ControlDescriptor& desc) {
-                if (!ShouldLogStateChange(desc, logRawKnobs, logRawGauges))
-                    return;
-                lastLoggedValues_[desc.identifier] = ReadControlValue(desc, stateMap_);
-            });
-            logStateChangesPrimed_    = true;
-            seededBaselineThisFrame   = true;
-            logStateChangesArmedNoticeSent_ = true;
-            PostLog(hwnd_, L"State-change logging armed (startup settle complete).");
-        }
-
-        if (dirty.empty()) return;
-
-        std::unordered_set<std::string> seenIds;
-        size_t changedCount = 0;
-        size_t emittedCount = 0;
-
-        for (uint16_t addr : dirty) {
-            const auto* list = controlDb_.lookupByAddr(addr);
-            if (!list) continue;
-
-            for (const auto* desc : *list) {
-                if (!seenIds.insert(desc->identifier).second) continue;
-                if (!ShouldLogStateChange(*desc, logRawKnobs, logRawGauges))
-                    continue;
-
-                uint32_t value = ReadControlValue(*desc, stateMap_);
-                auto [it, inserted] = lastLoggedValues_.emplace(desc->identifier, value);
-
-                if (!logStateChangesPrimed_) {
-                    // Not yet primed — accumulate baseline silently.
-                    it->second = value;
-                    continue;
-                }
-
-                // Suppress startup churn: refresh the cached baseline until
-                // logging is armed. Also skip the exact frame where we seeded
-                // the settled baseline so the arm transition itself is silent.
-                if (!loggingArmed || seededBaselineThisFrame) {
-                    it->second = value;
-                    continue;
-                }
-
-                // New identifier — record its initial value without logging.
-                if (inserted) {
-                    it->second = value;
-                    continue;
-                }
-
-                // No change — nothing to log.
-                if (it->second == value) continue;
-
-                it->second = value;
-                ++changedCount;
-                if (emittedCount < 20) {
-                    PostLog(hwnd_, FormatWireStateChange(*desc, stateMap_));
-                    ++emittedCount;
-                }
-            }
-        }
-
-        if (!logStateChangesPrimed_) {
-            logStateChangesPrimed_ = true;
-        } else if (changedCount > emittedCount) {
+        if (liveLogDiagnostics_.load(std::memory_order_relaxed) && (fc == 1 || fc % 300 == 0)) {
             std::wstringstream m;
-            m << L"  ... and " << (changedCount - emittedCount) << L" more changes.";
+            m << (config_.dryRun ? L"Dry-run: " : L"Bridge: ") << fc << L" exporter datagrams processed.";
             PostLog(hwnd_, m.str());
         }
     }
 
-    // ── Main receive loop ────────────────────────────────────────────────────
+    /// Tell the operator when the aircraft, activity or catalogue changes.
+    void LogHeaderChanges(const hornet_native::DatagramHeader& header) {
+        if (header.aircraft == lastHeaderLogged_.aircraft && header.active == lastHeaderLogged_.active &&
+            header.catalogHash == lastHeaderLogged_.catalogHash)
+            return;
+        if (header.catalogHash != Hornet::kCatalogHash) {
+            PostLog(hwnd_, L"WARNING: HornetLinkNative.lua was generated from a different control catalogue "
+                           L"than this program. Copy the exporter from this release into Saved Games\\DCS\\Scripts.");
+        }
+        std::wstringstream m;
+        m << L"Exporter: aircraft " << (header.aircraft.empty() ? std::wstring(L"(none)") : Utf8ToWide(header.aircraft))
+          << (header.active ? L", active." : L", idle (not in a supported aircraft).");
+        PostLog(hwnd_, m.str());
+        lastHeaderLogged_ = header;
+    }
+
+    /// Send the changed ids (or everything, after a join or mode change) to every link.
+    uint64_t DispatchState(const std::vector<uint16_t>& dirty) {
+        if (config_.dryRun || !source_) return 0;
+        const auto& state = source_->state();
+        uint64_t writes = 0;
+        for (auto& port : ports_) {
+            std::lock_guard<std::mutex> lock(port->mutex);
+            if (!port->link.v2Confirmed()) continue;
+            auto& session = port->link.session;
+            if (session.takeFullStateDue()) session.sendState(state, state.allIds());
+            else if (!dirty.empty()) session.sendState(state, dirty);
+            else continue;
+            ++writes;
+        }
+        return writes;
+    }
+
+    /// Track the interval between exporter datagrams.
+    void UpdateDispatchMetrics(uint64_t portWritesThisFrame) {
+        const auto now = std::chrono::steady_clock::now();
+        if (haveLastFrameTime_) {
+            dispatchMetrics_.update(static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(now - lastFrameTime_).count()));
+        }
+        lastFrameTime_ = now;
+        haveLastFrameTime_ = true;
+        if (portWritesThisFrame > 0) ++dispatchFramesWithWrites_;
+    }
+
+    /// True when the control's kind is selected by the log channel checkboxes.
+    bool ShouldLogControl(uint16_t id, bool logRawKnobs, bool logRawGauges) const {
+        Hornet::ControlInfo row{};
+        if (!Hornet::findControl(id, row)) return false;
+        switch (static_cast<Hornet::Kind>(row.kind)) {
+        case Hornet::Kind::Axis:  return logRawKnobs;
+        case Hornet::Kind::Gauge: return logRawGauges;
+        default:                  return true;
+        }
+    }
 
     /**
-     * @brief Worker-thread main loop: receive export data and drive the parser.
+     * @brief Log controls that changed this datagram.
      *
-     * @details
-     * Runs on the worker thread started by Start(). When `socket_` is invalid
-     * (first run or after a disconnection) it calls the appropriate socket
-     * initialiser and retries with exponential backoff (1 s → 5 s cap).
-     *
-     * Receive timeouts (@ref kSocketReceiveTimeoutMs) are treated as normal
-     * idle periods — the loop simply checks `running_` and waits again.
-     * Any other socket error triggers a reconnect cycle.
-     *
-     * For UDP mode, `flushFrame()` is called after each datagram so the parser
-     * treats each datagram as a complete frame regardless of sync-byte boundary.
-     *
-     * On exit the socket is closed, CleanupResources() is called, and
-     * `kBridgeStoppedMessage` is posted to the UI window.
+     * Suppressed for @ref kLogStartupSettleWindow after Start() so the mission
+     * load burst is not logged. At most 20 lines per datagram.
      */
-    // ── Members ──────────────────────────────────────────────────────────────
+    void LogStateChanges(const std::vector<uint16_t>& dirty) {
+        if (!liveLogChanges_.load(std::memory_order_relaxed) || dirty.empty() || !source_) return;
+        if (std::chrono::steady_clock::now() < logStateChangesArmedAt_) return;
+        if (!logStateChangesArmedNoticeSent_) {
+            logStateChangesArmedNoticeSent_ = true;
+            PostLog(hwnd_, L"State-change logging armed (startup settle complete).");
+            return; // this datagram may still carry the settle burst
+        }
 
-    const wchar_t* SourceTypeToText(SimSourceType sourceType) const {
-        switch (sourceType) {
-        case SimSourceType::DcsDirect:  return L"DCS Lua direct (127.0.0.1:42002)";
-        case SimSourceType::DcsBiosUdp: return L"DCS-BIOS UDP multicast (239.255.50.10:5010)";
-        case SimSourceType::DcsBiosTcp: return L"DCS-BIOS TCP (127.0.0.1:7778)";
-        case SimSourceType::ReplayFile: return L"Replay file";
-        case SimSourceType::Msfs:       return L"MSFS (stub)";
-        default:                        return L"Unknown";
+        const bool logRawKnobs  = liveLogRawKnobs_.load(std::memory_order_relaxed);
+        const bool logRawGauges = liveLogRawGauges_.load(std::memory_order_relaxed);
+        const auto& state = source_->state();
+        size_t changed = 0;
+        size_t emitted = 0;
+        for (uint16_t id : dirty) {
+            if (!ShouldLogControl(id, logRawKnobs, logRawGauges)) continue;
+            const hornet_native::Value* v = state.get(id);
+            if (!v) continue;
+            ++changed;
+            if (emitted >= 20) continue;
+            std::string text = v->kind == hn::VALUE_TEXT ? "\"" + v->text + "\""
+                                                          : hornet_native::valueText(id, v->number);
+            PostLog(hwnd_, L"  " + Utf8ToWide(hornet_native::controlName(id)) + L" = " + Utf8ToWide(text));
+            ++emitted;
+        }
+        if (changed > emitted) {
+            std::wstringstream m;
+            m << L"  ... and " << (changed - emitted) << L" more changes.";
+            PostLog(hwnd_, m.str());
         }
     }
 
     void PostStartupReadinessSummary() {
-        size_t bidirCount = 0;
-        size_t legacyCount = 0;
-        size_t masterCount = 0;
-        size_t slaveCount = 0;
-        size_t downstreamSlaveCount = 0;
-
-        for (const auto& serialPort : ports_) {
-            if (!serialPort) continue;
-            if (serialPort->info.bidir) ++bidirCount;
-
-            switch (serialPort->info.role) {
-            case DeviceRole::Legacy:
-                ++legacyCount;
-                break;
-            case DeviceRole::RS485Master:
-                ++masterCount;
-                downstreamSlaveCount += serialPort->info.slaves.size();
-                break;
-            case DeviceRole::RS485Slave:
-                ++slaveCount;
-                break;
-            default:
-                break;
-            }
-        }
-
         PostLog(hwnd_, L"=== Startup Readiness ===");
-
-        std::wstringstream sourceLine;
-        sourceLine << L"Source: " << SourceTypeToText(config_.sourceType)
-                   << L" [connected=" << (source_ && source_->isConnected() ? L"yes" : L"no") << L"]";
-        PostLog(hwnd_, sourceLine.str());
-
-        if (config_.sourceType == SimSourceType::DcsDirect) {
-            PostLog(hwnd_, L"Source data check: waiting for first Lua export frame...");
-        } else if (config_.sourceType == SimSourceType::DcsBiosUdp ||
-                   config_.sourceType == SimSourceType::DcsBiosTcp) {
-            PostLog(hwnd_, L"Source data check: waiting for first DCS-BIOS frame...");
-        }
-
-        std::wstringstream controlsLine;
-        controlsLine << L"Control database: " << loadedControlCount_
-                     << L" controls loaded";
-        PostLog(hwnd_, controlsLine.str());
-
-        std::wstringstream comLine;
-        comLine << L"COM ports: opened " << ports_.size()
-                << L" / requested " << config_.comPorts.size()
-                << L" [bidir=" << bidirCount << L", legacy=" << legacyCount << L"]";
-        PostLog(hwnd_, comLine.str());
-
-        std::wstringstream rs485Line;
-        rs485Line << L"RS-485 topology: masters=" << masterCount
-                  << L", slaves=" << slaveCount
-                  << L", downstream slaves declared=" << downstreamSlaveCount;
-        PostLog(hwnd_, rs485Line.str());
-
+        PostLog(hwnd_, L"Source: HornetLinkNative.lua, state on 127.0.0.1:42003, inputs to 127.0.0.1:42004");
+        PostLog(hwnd_, L"Exporter data: waiting for the first datagram (start a mission in DCS)...");
+        std::wstringstream cat;
+        cat << L"Control catalogue: " << Hornet::kCatalogControlCount << L" controls, hash 0x"
+            << std::hex << std::uppercase << std::setw(8) << std::setfill(L'0')
+            << static_cast<unsigned>(Hornet::kCatalogHash);
+        PostLog(hwnd_, cat.str());
+        std::wstringstream com;
+        com << L"COM ports: opened " << ports_.size() << L" / requested " << config_.comPorts.size()
+            << L"; asking each for a protocol v2 HELLO.";
+        PostLog(hwnd_, com.str());
+        PostLog(hwnd_, std::wstring(L"Hub mode: ") + ModeToText(currentMode_));
         PostLog(hwnd_, L"=========================");
     }
 
-    HWND  hwnd_                 = nullptr;         ///< Owner window for PostLog() and PostMessage()
-    BridgeConfig                config_;           ///< Current run configuration snapshot
-    BiosStateMap                stateMap_;         ///< 64 KB live DCS cockpit state
-    ControlDatabase             controlDb_;        ///< Address→descriptor lookup table
-    std::unique_ptr<ISimSource> source_;           ///< Active simulator data source
-    std::vector<std::unique_ptr<SerialPort>> ports_; ///< Open serial ports managed by this controller
-    std::atomic<bool>           running_{false};   ///< Session-active flag; set to false by Stop()
-    std::mutex                  resourceMutex_;    ///< Serialises CleanupResources()
-    std::atomic<uint64_t>       frameCounter_{0};                 ///< Total frames received since Start()
-    std::atomic<uint64_t>       dispatchFramesWithWrites_{0};     ///< Frames where at least one port write occurred
-    OnlineAverage               dispatchMetrics_;   ///< Frame-level dispatch wall-clock latency
-    OnlineAverage               portWriteMetrics_;  ///< Per-port serial WriteFile() latency
-    bool                        logStateChanges_ = false;         ///< User option: emit per-frame change lines
-    bool                        logStateChangesPrimed_ = false;   ///< True after initial baseline is captured
-    std::chrono::steady_clock::time_point logStateChangesArmedAt_ = std::chrono::steady_clock::now(); ///< When settle window expires
-    bool                        logStateChangesArmedNoticeSent_ = false; ///< Prevents repeat arm-notice logs
-    std::unordered_map<std::string, uint32_t> lastLoggedValues_; ///< Previous value cache for delta detection
-    BridgeMode                  currentMode_{BridgeMode::Sim};    ///< Current hub operating mode
-    size_t                      loadedControlCount_ = 0;          ///< Number of control descriptors loaded at Start()
-    std::chrono::steady_clock::time_point startedAt_ = std::chrono::steady_clock::now(); ///< Session start time
-    std::atomic<bool>           firstFrameNoticeSent_{false};     ///< Ensures first-frame readiness line is emitted once
+    // ── Members ──────────────────────────────────────────────────────────────
 
-    // Live-updatable logging flags (written by UI thread, read by worker thread)
-    std::atomic<bool> liveLogChanges_{false};     ///< Current effective state of logStateChanges_
-    std::atomic<bool> liveLogRawKnobs_{true};     ///< Current effective state of logRawKnobsDials
-    std::atomic<bool> liveLogRawGauges_{false};   ///< Current effective state of logRawGauges
-    std::atomic<bool> liveLogDiagnostics_{false}; ///< Transport diagnostics channel (heartbeats, reconnects)
+    HWND hwnd_ = nullptr;
+    BridgeConfig config_;
+    std::unique_ptr<hornet_native::HornetNativeSource> source_;
+    std::vector<std::unique_ptr<SerialPort>> ports_;
+    std::atomic<bool> running_{false};
+    std::mutex resourceMutex_;
+    std::atomic<BridgeMode> currentMode_{BridgeMode::Sim};
+    std::chrono::steady_clock::time_point startedAt_ = std::chrono::steady_clock::now();
+    std::atomic<bool> firstFrameNoticeSent_{false};
+
+    // Source worker thread only
+    hornet_native::DatagramHeader lastHeaderLogged_;
+    std::chrono::steady_clock::time_point lastFrameTime_{};
+    bool haveLastFrameTime_ = false;
+    std::chrono::steady_clock::time_point logStateChangesArmedAt_ = std::chrono::steady_clock::now();
+    bool logStateChangesArmedNoticeSent_ = false;
+
+    std::atomic<uint64_t> frameCounter_{0};
+    std::atomic<uint64_t> dispatchFramesWithWrites_{0};
+    OnlineAverage dispatchMetrics_;
+    OnlineAverage portWriteMetrics_;
+
+    // Written by the UI thread, read by worker threads
+    std::atomic<bool> liveLogChanges_{false};
+    std::atomic<bool> liveLogRawKnobs_{true};
+    std::atomic<bool> liveLogRawGauges_{false};
+    std::atomic<bool> liveLogDiagnostics_{false};
 };
 
 // ─── UI state ─────────────────────────────────────────────────────────────────
@@ -1408,7 +968,7 @@ struct UiState {
     HWND sourceLabel       = nullptr; ///< "Source:" static label
     HWND portsLabel        = nullptr; ///< "COM Ports:" static label
     HWND hintLabel         = nullptr; ///< Usage hint label below the port field
-    HWND sourceCombo       = nullptr; ///< Sim source selector combo box
+    HWND sourceCombo       = nullptr; ///< Sim source selector (one entry today)
     HWND portsEdit         = nullptr; ///< COM port range text field (e.g. "3,5-7")
     HWND autoDetectButton  = nullptr; ///< "Auto-detect" button
     HWND toggleButton      = nullptr; ///< Start / Stop button
@@ -1422,8 +982,10 @@ struct UiState {
     HWND logDiagnosticsCheckbox = nullptr; ///< "Log Diagnostics" channel toggle
     HWND captureButton     = nullptr; ///< "Start Capture" / "Stop Capture" stream-to-disk button
     HWND modeSimBtn        = nullptr; ///< "Sim" mode toolbar button
-    HWND modePreflightBtn  = nullptr; ///< "Preflight" mode toolbar button
+    HWND modeLampTestBtn   = nullptr; ///< "Lamp Test" mode toolbar button
     HWND modeMainBtn       = nullptr; ///< "Maintenance" mode toolbar button
+    HWND modeWiringBtn     = nullptr; ///< "Wiring Test" mode toolbar button
+    HWND nodesButton       = nullptr; ///< "Show Nodes" button
     HWND logText           = nullptr; ///< Scrolling read-only log edit control
 
     // GDI resources
@@ -1472,16 +1034,17 @@ struct UiState {
 void LayoutControls(UiState* state, int W, int H) {
     if (!state) return;
     const int margin = 16, gap = 8, rowH = 28;
-    const int labelW = 62, modeW = 310, buttonW = 110, startW = 110, modeBtnW = 90;
+    const int labelW = 62, modeW = 300, buttonW = 110, startW = 110, modeBtnW = 100;
 
     int y = margin;
     MoveWindow(state->sourceLabel, margin, y + 4, labelW, 20, TRUE);
     MoveWindow(state->sourceCombo, margin + labelW + 4, y, modeW, rowH + 220, TRUE);
     // Mode toolbar buttons (right-aligned on source row)
-    int modeBtnX = W - margin - modeBtnW * 3 - gap * 2;
-    MoveWindow(state->modeSimBtn,       modeBtnX,                         y, modeBtnW, rowH, TRUE);
-    MoveWindow(state->modePreflightBtn, modeBtnX + modeBtnW + gap,        y, modeBtnW, rowH, TRUE);
-    MoveWindow(state->modeMainBtn,      modeBtnX + (modeBtnW + gap) * 2,  y, modeBtnW, rowH, TRUE);
+    int modeBtnX = W - margin - modeBtnW * 4 - gap * 3;
+    MoveWindow(state->modeSimBtn,      modeBtnX,                         y, modeBtnW, rowH, TRUE);
+    MoveWindow(state->modeLampTestBtn, modeBtnX + modeBtnW + gap,        y, modeBtnW, rowH, TRUE);
+    MoveWindow(state->modeMainBtn,     modeBtnX + (modeBtnW + gap) * 2,  y, modeBtnW, rowH, TRUE);
+    MoveWindow(state->modeWiringBtn,   modeBtnX + (modeBtnW + gap) * 3,  y, modeBtnW, rowH, TRUE);
 
     y += rowH + gap;
     int portsX = margin + labelW + 4;
@@ -1502,6 +1065,7 @@ void LayoutControls(UiState* state, int W, int H) {
     MoveWindow(state->rawKnobsCheckbox,      margin,       y + 2, 200, 22, TRUE);
     MoveWindow(state->rawGaugesCheckbox,     margin + 210, y + 2, 180, 22, TRUE);
     MoveWindow(state->logDiagnosticsCheckbox,margin + 400, y + 2, 170, 22, TRUE);
+    MoveWindow(state->nodesButton,   std::max(margin, W - margin - buttonW - gap - buttonW), y - 2, buttonW, rowH, TRUE);
     MoveWindow(state->captureButton, std::max(margin, W - margin - buttonW), y - 2, buttonW, rowH, TRUE);
 
     y += rowH + gap + 16;
@@ -1692,7 +1256,7 @@ void ExportLogToFile(HWND hwnd) {
     if (!s) return;
     if (s->logBuffer.empty()) { AppendToLog(s, L"No log content to export.\r\n"); return; }
 
-    wchar_t fp[MAX_PATH] = L"dcsbios-serial-bridge-log.txt";
+    wchar_t fp[MAX_PATH] = L"hornet-link-log.txt";
     OPENFILENAMEW ofn = {};
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner   = hwnd;
@@ -1735,7 +1299,6 @@ void ToggleBridge(HWND hwnd) {
         return;
     }
 
-    int sourceIndex = static_cast<int>(SendMessage(s->sourceCombo, CB_GETCURSEL, 0, 0));
     auto parsedPorts = ParsePorts(GetWindowTextContent(s->portsEdit));
     if (parsedPorts.empty()) {
         parsedPorts = DetectAvailableComPorts();
@@ -1744,30 +1307,7 @@ void ToggleBridge(HWND hwnd) {
     }
 
     BridgeConfig cfg;
-    // Map combo index to SimSourceType
-    switch (sourceIndex) {
-    case 0: cfg.sourceType = SimSourceType::DcsDirect;  break;
-    case 1: cfg.sourceType = SimSourceType::DcsBiosUdp; break;
-    case 2: cfg.sourceType = SimSourceType::DcsBiosTcp; break;
-    case 3: cfg.sourceType = SimSourceType::ReplayFile; break;
-    case 4: cfg.sourceType = SimSourceType::Msfs;       break;
-    default: cfg.sourceType = SimSourceType::DcsDirect; break;
-    }
-
-    // For replay file source, ask for a file path
-    if (cfg.sourceType == SimSourceType::ReplayFile) {
-        wchar_t fp[MAX_PATH] = {};
-        OPENFILENAMEW ofn = {};
-        ofn.lStructSize = sizeof(ofn);
-        ofn.hwndOwner   = hwnd;
-        ofn.lpstrFilter = L"Binary Replay Files (*.bin;*.replay)\0*.bin;*.replay\0All Files (*.*)\0*.*\0";
-        ofn.lpstrFile   = fp;
-        ofn.nMaxFile    = MAX_PATH;
-        ofn.Flags       = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
-        if (!GetOpenFileNameW(&ofn)) return;
-        cfg.replayFilePath = fp;
-    }
-
+    cfg.initialMode = s->controller->GetMode();
     cfg.dryRun          = (SendMessage(s->dryRunCheckbox,     BM_GETCHECK, 0, 0) == BST_CHECKED);
     cfg.logStateChanges = (SendMessage(s->logChangesCheckbox, BM_GETCHECK, 0, 0) == BST_CHECKED);
     cfg.logRawKnobsDials = (SendMessage(s->rawKnobsCheckbox,  BM_GETCHECK, 0, 0) == BST_CHECKED);
@@ -1781,14 +1321,7 @@ void ToggleBridge(HWND hwnd) {
     SaveCurrentConfig(cfg);  // persist ports + source for next launch
     ResetUiMetrics(s);
     SetWindowTextW(s->toggleButton, L"Stop");
-    std::wstring status;
-    switch (cfg.sourceType) {
-    case SimSourceType::DcsDirect:  status = L"Running (Hornet Link Lua)"; break;
-    case SimSourceType::DcsBiosUdp: status = L"Running (DCS-BIOS UDP)";    break;
-    case SimSourceType::DcsBiosTcp: status = L"Running (DCS-BIOS TCP)";    break;
-    case SimSourceType::ReplayFile: status = L"Running (Replay)";           break;
-    case SimSourceType::Msfs:       status = L"Running (MSFS stub)";        break;
-    }
+    std::wstring status = L"Running (Hornet Link native)";
     if (cfg.dryRun) status += L" [Dry Run]";
     SetStatus(s, status);
     EnableWindow(s->sourceCombo, FALSE);
@@ -1829,18 +1362,14 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
 
         s->sourceLabel  = cw(L"STATIC",   L"Source:",                  0);
         s->sourceCombo  = cw(L"COMBOBOX", L"",          CBS_DROPDOWNLIST,  kControlMode);
-        // Source options in plan.md Phase 1 order
-        SendMessage(s->sourceCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"DCS \u2014 Hornet Link (Lua export)"));
-        SendMessage(s->sourceCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"DCS \u2014 DCS-BIOS Stream (UDP)"));
-        SendMessage(s->sourceCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"DCS \u2014 DCS-BIOS Stream (TCP)"));
-        SendMessage(s->sourceCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Replay File\u2026"));
-        SendMessage(s->sourceCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"MSFS 2024 (Coming Soon)"));
+        SendMessage(s->sourceCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"DCS \u2014 Hornet Link native (HornetLinkNative.lua)"));
         SendMessage(s->sourceCombo, CB_SETCURSEL, 0, 0); // Default: Hornet Link
 
-        // Mode toolbar buttons (Sim / Preflight / Maintenance)
-        s->modeSimBtn       = cw(L"BUTTON", L"Sim",         BS_PUSHBUTTON, kControlModeSimBtn);
-        s->modePreflightBtn = cw(L"BUTTON", L"Preflight",   BS_PUSHBUTTON, kControlModePreflightBtn);
-        s->modeMainBtn      = cw(L"BUTTON", L"Maintenance", BS_PUSHBUTTON, kControlModeMainBtn);
+        // Mode toolbar buttons (protocol v2 modes)
+        s->modeSimBtn      = cw(L"BUTTON", L"Sim",         BS_PUSHBUTTON, kControlModeSimBtn);
+        s->modeLampTestBtn = cw(L"BUTTON", L"Lamp Test",   BS_PUSHBUTTON, kControlModeLampTestBtn);
+        s->modeMainBtn     = cw(L"BUTTON", L"Maintenance", BS_PUSHBUTTON, kControlModeMainBtn);
+        s->modeWiringBtn   = cw(L"BUTTON", L"Wiring Test", BS_PUSHBUTTON, kControlModeWiringBtn);
 
         s->portsLabel       = cw(L"STATIC",   L"COM Ports:",               0);
         s->portsEdit        = cw(L"EDIT",      L"",    WS_BORDER | ES_AUTOHSCROLL, kControlPorts);
@@ -1848,12 +1377,13 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
         s->toggleButton     = cw(L"BUTTON",    L"Start",        BS_PUSHBUTTON, kControlToggle);
         s->dryRunCheckbox   = cw(L"BUTTON",    L"Dry Run (no serial write)", BS_AUTOCHECKBOX, kControlDryRun);
         s->logChangesCheckbox = cw(L"BUTTON",  L"Log State Changes",        BS_AUTOCHECKBOX, kControlLogChanges);
-        s->rawKnobsCheckbox = cw(L"BUTTON",    L"Raw Knobs/Dials",          BS_AUTOCHECKBOX, kControlRawKnobs);
-        s->rawGaugesCheckbox = cw(L"BUTTON",   L"Raw Gauges",               BS_AUTOCHECKBOX, kControlRawGauges);
+        s->rawKnobsCheckbox = cw(L"BUTTON",    L"Axes (Knobs/Pots)",        BS_AUTOCHECKBOX, kControlRawKnobs);
+        s->rawGaugesCheckbox = cw(L"BUTTON",   L"Gauges",                   BS_AUTOCHECKBOX, kControlRawGauges);
         s->logDiagnosticsCheckbox = cw(L"BUTTON", L"Log Diagnostics",        BS_AUTOCHECKBOX, kControlLogDiagnostics);
         s->exportLogButton  = cw(L"BUTTON",    L"Export Log",   BS_PUSHBUTTON, kControlExportLog);
         s->selfTestButton   = cw(L"BUTTON",    L"Self Test",    BS_PUSHBUTTON, kControlSelfTest);
         s->captureButton    = cw(L"BUTTON",    L"Start Capture", BS_PUSHBUTTON, kControlCapture);
+        s->nodesButton      = cw(L"BUTTON",    L"Show Nodes",   BS_PUSHBUTTON, kControlNodes);
         s->statusText       = cw(L"STATIC",    L"Stopped",                  0, kControlStatus);
         s->hintLabel        = cw(L"STATIC",    L"F8 toggles Start/Stop",    0);
         s->logText          = cw(L"EDIT",       L"",
@@ -1865,7 +1395,8 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
                          s->autoDetectButton, s->toggleButton, s->dryRunCheckbox,
                          s->logChangesCheckbox, s->rawKnobsCheckbox, s->rawGaugesCheckbox,
                          s->logDiagnosticsCheckbox, s->captureButton,
-                         s->modeSimBtn, s->modePreflightBtn, s->modeMainBtn,
+                         s->modeSimBtn, s->modeLampTestBtn, s->modeMainBtn, s->modeWiringBtn,
+                         s->nodesButton,
                          s->exportLogButton, s->selfTestButton,
                          s->statusText, s->hintLabel, s->logText }) {
             ApplyFont(s, c);
@@ -1968,16 +1499,19 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
             break;
         }
         case kControlModeSimBtn:
-            if (s->controller && s->controller->IsRunning())
-                s->controller->SetMode(BridgeMode::Sim);
+            if (s->controller) s->controller->SetMode(BridgeMode::Sim);
             break;
-        case kControlModePreflightBtn:
-            if (s->controller && s->controller->IsRunning())
-                s->controller->SetMode(BridgeMode::Preflight);
+        case kControlModeLampTestBtn:
+            if (s->controller) s->controller->SetMode(BridgeMode::LampTest);
             break;
         case kControlModeMainBtn:
-            if (s->controller && s->controller->IsRunning())
-                s->controller->SetMode(BridgeMode::Maintenance);
+            if (s->controller) s->controller->SetMode(BridgeMode::Maintenance);
+            break;
+        case kControlModeWiringBtn:
+            if (s->controller) s->controller->SetMode(BridgeMode::WiringTest);
+            break;
+        case kControlNodes:
+            if (s->controller) s->controller->LogNodeSummary();
             break;
         case kControlExportLog:
             ExportLogToFile(hwnd);
@@ -2188,12 +1722,6 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
     UiState* s = GetUiState(hwnd);
     if (s) {
         s->startupOptions = std::move(opts);
-        if (s->startupOptions.forceUdp.has_value()) {
-            // Map legacy --udp / --tcp flags to new source combo
-            // --udp → DCS-BIOS UDP (index 1), --tcp → DCS-BIOS TCP (index 2)
-            SendMessage(s->sourceCombo, CB_SETCURSEL,
-                        s->startupOptions.forceUdp.value() ? 1 : 2, 0);
-        }
         if (s->startupOptions.ports.has_value())
             SetWindowTextW(s->portsEdit, JoinPorts(s->startupOptions.ports.value()).c_str());
         if (s->startupOptions.dryRun)
