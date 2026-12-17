@@ -8,6 +8,31 @@ in `libraries/HornetLink/library.properties`.
 
 ## [Unreleased]
 
+### Changed — the bridge runs on protocol v2; v1 removed
+- `hornet-link.exe` now runs the Hornet-native path: exporter state on UDP
+  `127.0.0.1:42003`, panel inputs to `127.0.0.1:42004`, one protocol v2 session
+  per COM port. Ports that don't answer HELLO are reported once and asked again
+  every 2 s.
+- Mode buttons are the v2 modes: Sim, Lamp Test, Maintenance, Wiring Test.
+  New **Show Nodes** button lists each link and the boards behind it.
+- `NativeLinkNegotiator::fallbackToV1` is now `onHelloTimeout` (default 2 s).
+- Library: `Hc165::bit()` / `Hc595::bit()` renamed to `pin()`. The old name
+  clashed with the Arduino `bit()` macro and broke every AVR sketch build
+  (CI red since 30 Sep 2026). The test Arduino stub now defines the `bit*`
+  macros so this is caught by the unit tests.
+- Test `main()` and suite registry moved to `tests/test_runner.cpp`.
+
+### Removed
+- Protocol v1 and everything DCS-BIOS-based at run time: the DCS-BIOS UDP/TCP,
+  Lua-direct (42002), replay and MSFS-stub sources, the v1 handshake, delta
+  frames and import lines, the control database, `ProfileStore` with
+  `device_profiles.json` and `templates/panels.json`, `RS485ProtocolSpec.hpp`,
+  `HornetLinkExport.lua`, the v1 firmware (`HornetLink.h` and
+  `HornetLink*.h`), the three v1 sketches, their tests and fuzzers,
+  `connect-logger.py`, `test-virtual-com.cmd`, `docs/PROTOCOL_REFERENCE.md`
+  and `docs/FIRMWARE_GUIDE.md`.
+- Startup flags `--udp` and `--tcp`.
+
 ### Added — Hornet-native protocol v2 (stage 1)
 - F/A-18C control catalogue (`catalog/fa18c.json`) with stable IDs, readable
   names, types and position names. The generator
@@ -30,7 +55,7 @@ in `libraries/HornetLink/library.properties`.
   F/A-18C, and can be pasted into Export.lua.
 - Bridge-side v2 logic (`HornetNative.hpp`): exporter parser, input
   validation, DCS-is-truth sync tracker with an optional overlay, readable
-  frame decoder, `LinkSession`. It is not yet wired into the bridge UI (stage 2).
+  frame decoder, `LinkSession`.
 - Tests: a v2 unit suite including a simulated 3-slave bus, three fuzz
   targets, a CI generator check, and v2 sketch builds for Leonardo, Mega,
   ESP32 and Arduino Giga.

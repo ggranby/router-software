@@ -1,365 +1,83 @@
 # Hornet Link — API Reference
 
-Complete reference for all public C++ types and functions in the PC bridge.
+Bridge-side C++ types (`Programs/dcsbios-serial-bridge/src/`). The Arduino API
+(`Hornet.h`) is covered in [FIRST_PANEL.md](FIRST_PANEL.md) and in the
+function catalogue in [REFERENCE.md](../REFERENCE.md). Wire formats are in
+[PROTOCOL_V2.md](PROTOCOL_V2.md).
 
 ---
 
-## BiosStateMap (`BiosProtocol.hpp`)
-
-64 KiB array representing the DCS-BIOS cockpit state.
-
-```cpp
-class BiosStateMap {
-public:
-    // Read a 16-bit word at an even byte address.
-    uint16_t read(uint16_t byteAddr) const;
-
-    // Write a 16-bit word (called by ExportParser).
-    void write(uint16_t byteAddr, uint16_t value);
-
-    // Raw byte array pointer (read-only).
-    const uint8_t* raw() const;
-
-    // Reset all bytes to zero.
-    void clear();
-};
-```
-
----
-
-## ExportParser (`BiosProtocol.hpp`)
-
-Byte-stream state machine for the DCS-BIOS export protocol.
-
-```cpp
-class ExportParser {
-public:
-    explicit ExportParser(BiosStateMap& stateMap);
-
-    // Feed raw bytes from the network or COM port.
-    void processBytes(const uint8_t* data, size_t len);
-
-    // Force a frame flush (used in UDP mode where datagram = frame).
-    void flushFrame();
-
-    // Callback fired after each sync frame is processed.
-    // dirty = sorted list of even byte addresses that changed.
-    std::function<void(const std::vector<uint16_t>& dirty)> onFrameSync;
-};
-```
-
----
-
-## ISimSource (`SimSource.hpp`)
-
-Abstract interface for pluggable simulator data sources.
-
-```cpp
-class ISimSource {
-public:
-    virtual ~ISimSource() = default;
-
-    // Connect to the simulator.  Returns false on error.
-    // hwnd is used for PostLog() calls from the worker thread.
-    virtual bool connect(BiosStateMap& stateMap, HWND hwnd) = 0;
-
-    // Disconnect and join the worker thread.
-    virtual void disconnect() = 0;
-
-    // True when the source is actively receiving data.
-    virtual bool isConnected() const = 0;
-
-    // Forward an import command to DCS.
-    virtual void sendImport(const ImportCommand& cmd) = 0;
-
-    // Human-readable name shown in log and status bar.
-    virtual std::wstring displayName() const = 0;
-
-    // True for stub sources (MsfsSource).
-    virtual bool isStub() const { return false; }
-
-    // Callback set by BridgeController::Start() before connect() is called.
-    std::function<void(const std::vector<uint16_t>& dirty)> onFrameSync;
-};
-```
-
----
-
-## DcsDirectSource (`DcsDirectSource.hpp`)
-
-Receives DCS-BIOS frames via UDP on `127.0.0.1:42002` from the Lua exporter.
-
-```cpp
-class DcsDirectSource : public ISimSource {
-public:
-    static constexpr uint16_t kListenPort = 42002;
-
-    bool connect(BiosStateMap&, HWND) override;
-    void disconnect() override;
-    bool isConnected() const override;
-    void sendImport(const ImportCommand&) override;
-    std::wstring displayName() const override;
-};
-```
-
----
-
-## DcsBiosSource (`DcsBiosSource.hpp`)
-
-Receives DCS-BIOS frames from the standard UDP multicast or TCP stream.
-
-```cpp
-class DcsBiosSource : public ISimSource {
-public:
-    enum class Mode { Udp, Tcp };
-    explicit DcsBiosSource(Mode mode = Mode::Udp);
-
-    bool connect(BiosStateMap&, HWND) override;
-    void disconnect() override;
-    bool isConnected() const override;
-    void sendImport(const ImportCommand&) override;
-    std::wstring displayName() const override;
-};
-```
-
-UDP connects to multicast `239.255.50.10:5010`.
-TCP connects to `127.0.0.1:7778`.
-
----
-
-## ReplayFileSource (`ReplayFileSource.hpp`)
-
-Replays a binary capture file for offline testing.
-
-```cpp
-class ReplayFileSource : public ISimSource {
-public:
-    explicit ReplayFileSource(std::wstring filePath);
-
-    void setSpeedMultiplier(double mult); // Default 1.0
-
-    bool connect(BiosStateMap&, HWND) override;
-    void disconnect() override;
-    bool isConnected() const override;
-    void sendImport(const ImportCommand&) override; // no-op
-    std::wstring displayName() const override;
-};
-```
-
-Binary format: `[timestamp_ms:u32LE][payload_len:u16LE][payload:N bytes]`.
-
----
-
-## DeviceInfo (`DeviceRegistry.hpp`)
-
-Runtime record for one device connected on a COM port.
-
-```cpp
-struct DeviceInfo {
-    std::string  comPort;          // e.g. "COM10"
-    std::string  deviceName;       // from handshake
-    DeviceRole   role;             // Unknown/Legacy/Standalone/RS485Master/RS485Slave
-    bool         bidir;            // can send imports
-    bool         handshakeDone;
-
-    std::vector<Subscription> subscriptions;
-    std::vector<SlaveInfo>    slaves;          // RS-485 masters only
-
-    std::unordered_set<uint16_t> subAddrs;
-    bool wantsAll;
-
-    void buildAddrSet();
-    bool wantsAddress(uint16_t byteAddr) const;
-};
-```
-
----
-
-## SlaveInfo (`DeviceRegistry.hpp`)
-
-RS-485 slave declared by a master during handshake.
-
-```cpp
-struct SlaveInfo {
-    uint8_t     busAddress;    // 1–254
-    std::string name;
-    std::vector<Subscription> subs;
-    std::unordered_set<uint16_t> subAddrs;
-    bool wantsAll;
-
-    void buildAddrSet();
-    bool wantsAddress(uint16_t byteAddr) const;
-};
-```
-
----
-
-## HandshakeParser (`DeviceRegistry.hpp`)
-
-Parses the device pong frame byte by byte.
-
-```cpp
-class HandshakeParser {
-public:
-    enum class Result { Pending, Complete, Failed };
-
-    Result processByte(uint8_t b);
-    bool   complete() const;
-
-    // Transfer parsed data into a DeviceInfo record.
-    void populateDevice(DeviceInfo& d) const;
-
-    // Build a 4-byte probe (ping) frame.
-    static std::array<uint8_t, 4> pingFrame();
-
-    // Build a 4-byte acknowledgement frame.
-    static std::array<uint8_t, 4> ackFrame();
-};
-```
-
----
-
-## BuildDeltaFrame (`DeviceRegistry.hpp`)
-
-Builds a filtered DCS-BIOS frame for one device.
-
-```cpp
-std::vector<uint8_t> BuildDeltaFrame(
-    const BiosStateMap&          state,
-    const std::vector<uint16_t>& dirtyAddrs,
-    const DeviceInfo&            dev);
-```
-
-Returns an empty vector if the device has no interest in any dirty address.
-Otherwise returns a complete DCS-BIOS frame (sync + write records).
-
----
-
-## ProfileStore (`ProfileStore.hpp`)
-
-Persists per-device subscription lists as JSON. Portable (no Windows
-dependencies). Not yet wired into the bridge; see the Developer Guide.
-
-```cpp
-class ProfileStore {
-public:
-    // Load device_profiles.json and templates/panels.json from exeDir.
-    // Files over kProfileFileMaxBytes or with malformed JSON are rejected.
-    size_t load(const std::filesystem::path& exeDir);
-
-    // Parse documents held in memory (used by load(), tests, and fuzzing).
-    size_t parseUserProfiles(const std::string& json, const std::string& origin = "input");
-    size_t parseTemplates(const std::string& json, const std::string& origin = "input");
-
-    // Return a profile for deviceName, or nullopt if none found.
-    std::optional<DeviceProfile> resolve(const std::string& deviceName) const;
-
-    // Persist a device's subscription list (atomic temp-file + rename).
-    // Returns false for invalid names or I/O errors; see lastError().
-    bool save(const std::string& deviceName, const DeviceProfile& profile);
-
-    const std::string& lastError() const;
-};
-```
-
----
-
-## RS485ProtocolSpec (`RS485ProtocolSpec.hpp`)
-
-Protocol constants and utilities.
-
-```cpp
-// Constants
-constexpr uint8_t  kRS485STX              = 0xFE;
-constexpr uint32_t kRS485BaudRate         = 250000;
-constexpr uint16_t kRS485ReplyTimeoutMs   = 10;
-constexpr uint16_t kRS485KeepAlivePollMs  = 20;
-constexpr uint16_t kRS485ProbeTimeoutMs   = 300;
-constexpr uint16_t kRS485MaxPayloadBytes  = 512;
-
-// Sub-bus message type bytes
-constexpr uint8_t kSubBusMsgProbe       = 0x10;
-constexpr uint8_t kSubBusMsgProbeAck    = 0x11;
-constexpr uint8_t kSubBusMsgData        = 0x20;
-constexpr uint8_t kSubBusMsgImport      = 0x30;
-constexpr uint8_t kSubBusMsgMode        = 0x40;
-constexpr uint8_t kSubBusMsgModeAck     = 0x41;
-
-// Mode values
-constexpr uint8_t kModeValueSim         = 0;
-constexpr uint8_t kModeValuePreflight   = 1;
-constexpr uint8_t kModeValueMaintenance = 2;
-
-// CRC
-uint16_t crc16CcittFalse(const uint8_t* data, size_t len);
-
-// Frame encoding / decoding
-struct RS485Frame {
-    uint8_t  dst;
-    uint8_t  src;
-    std::vector<uint8_t> payload;
-
-    std::vector<uint8_t> encode() const;
-    static bool verifyCrc(const uint8_t* frame, size_t len);
-};
-```
-
----
-
-## BridgeController (`main.cpp`)
-
-Main orchestrator.  Owns the source, COM ports, and dispatch loop.
-
-```cpp
-class BridgeController {
-public:
-    explicit BridgeController(HWND hwnd);
-
-    bool Start(const BridgeConfig& config);
-    void Stop();
-    bool IsRunning() const;
-
-    void SetMode(BridgeMode mode);
-    BridgeMode GetMode() const;
-
-    void SetLoggingFlags(bool changes, bool knobs, bool gauges, bool diagnostics);
-};
-```
-
-### BridgeConfig
-
-```cpp
-struct BridgeConfig {
-    SimSourceType  sourceType      = SimSourceType::DcsDirect;
-    BridgeMode     initialMode     = BridgeMode::Sim;
-    std::wstring   replayFilePath;        // used when sourceType == ReplayFile
-    std::vector<int> comPorts;            // port numbers to open
-    bool           dryRun          = false;
-    bool           logStateChanges = false;
-    bool           logRawKnobsDials = true;
-    bool           logRawGauges    = false;
-    bool           logDiagnostics  = false;
-};
-```
-
-### BridgeMode
-
-```cpp
-enum class BridgeMode : uint8_t {
-    Sim         = 0,
-    Preflight   = 1,
-    Maintenance = 2,
-};
-```
-
-### SimSourceType
-
-```cpp
-enum class SimSourceType {
-    DcsDirect,   // Lua UDP receiver on port 42002
-    DcsBiosUdp,  // DCS-BIOS multicast UDP 239.255.50.10:5010
-    DcsBiosTcp,  // DCS-BIOS TCP 127.0.0.1:7778
-    ReplayFile,  // Binary capture replay
-    Msfs,        // MSFS 2024 (stub)
-};
-```
+## `HornetNative.hpp` (namespace `hornet_native`)
+
+Portable C++17, no Windows dependency; unit-tested and fuzzed on Linux.
+
+| Type / function | Purpose |
+|---|---|
+| `CatalogState` | Sim state keyed by catalogue id. `set()` marks ids dirty; `takeDirty()` returns and clears them; `allIds()` for a full refresh. |
+| `Value` | One control's value: `kind` (`hn::VALUE_*`), `number`, `text`. |
+| `parseExporterDatagram(data, state, header, stats)` | Parses one `HornetLinkNative.lua` datagram into `state`. Returns `ParseResult::Ok`, `NotHornetLink` or `BadHeader`. Unknown ids and bad lines are counted in `ParseStats` and skipped. |
+| `DatagramHeader` | `catalogHash`, `aircraft`, `active`, `full` from the datagram's first line. |
+| `validateInput(record)` | Checks an `hn::InputRecord` against the catalogue; returns 0 or an `hn::NACK_*` reason. |
+| `formatExporterInput(record)` | The exporter line for an input, e.g. `0101 SET 1`. |
+| `describeInput(record)` | Readable form, e.g. `MASTER_ARM.MASTER_ARM=ARM`. |
+| `controlName(id)`, `valueText(id, value)` | Catalogue names for logs. |
+| `buildStateFrames(state, ids, dst, seq)` | Encodes ids as STATE frames, split at the payload limit. |
+| `decodeFrame(header, payload, len)` | One-line decode of any v2 frame for logs. |
+| `SyncTracker` | Cockpit positions vs DCS state; `discrepancies()` and `overlayText()`. |
+| `LinkSession` | Host side of one v2 link (see below). |
+
+### `LinkSession`
+
+One COM port: a USB panel, or a bus master and its slaves. Not thread-safe;
+the caller serialises all calls.
+
+| Member | Purpose |
+|---|---|
+| `write` | Callback: bytes to send to the COM port. |
+| `onInput(src, record)` | Callback: a validated, de-duplicated input in Sim mode. |
+| `log` | Callback: frame decodes, catalogue-mismatch warnings (`WARNING ...`), wiring-test lines (`WIRING ...`). |
+| `sync` | Optional `SyncTracker*` fed from inputs and SYNC_REPORT. |
+| `start()` | Broadcasts `HELLO_REQUEST`. |
+| `feed(data, n)` | Bytes read from the COM port. Answers INPUT with ACK/NACK. |
+| `sendState(state, ids)` | Sends the ids some online node subscribed to. |
+| `takeFullStateDue()` | True once after a node joined or the mode changed. |
+| `setMode(mode)` | Broadcasts MODE; inputs are only forwarded in `MODE_SIM`. |
+| `nodes()`, `counters()`, `v2Confirmed()` | Node table, decoder counters, whether any v2 frame arrived. |
+| `reset()` | Clears per-connection state, keeps callbacks. |
+
+## `HornetNativeLink.hpp`
+
+| Type | Purpose |
+|---|---|
+| `NativeLinkNegotiator` | Wraps a `LinkSession`. `start()` sends HELLO_REQUEST; `poll()` returns true once (and calls `onHelloTimeout`) if no v2 frame arrived within `helloWindow` (default 2 s). |
+| `NativeBridgeRuntime` | One negotiator plus a `CatalogState`; `ingestDatagram()` parses and dispatches. Used by tests as a single-link model of the bridge. |
+
+## `HornetNativeSource.hpp` (Windows)
+
+`HornetNativeSource` binds `127.0.0.1:42003`, parses each datagram on its own
+thread into `state()` and calls `onFrameSync(header, dirtyIds)`. `sendInput()`
+sends an exporter line to `127.0.0.1:42004`. `connect()` / `disconnect()`
+start and join the thread.
+
+## `main.cpp`
+
+### `BridgeController`
+
+| Method | Purpose |
+|---|---|
+| `Start(config)` | Opens the COM ports (one `NativeLinkNegotiator` and read thread each) and the UDP source. |
+| `Stop()` | Joins every thread, then closes ports and sockets. |
+| `SetMode(mode)` | Sends MODE to every link; also sets the mode for the next `Start()`. |
+| `SetLoggingFlags(...)` | State changes, axes, gauges, diagnostics (frame decodes). |
+| `LogNodeSummary()` | Logs each link and the nodes behind it (Show Nodes button). |
+| `RunSelfTest()` | Parses a synthetic datagram, round-trips a STATE frame, checks input validation. |
+| `GetDispatchMetrics()` | Datagram interval and serial write timings for the status bar. |
+
+### `BridgeConfig`
+
+`initialMode`, `dryRun` (no COM ports opened), `logStateChanges`,
+`logRawKnobsDials` (axes), `logRawGauges`, `logDiagnostics`, `comPorts`.
+
+### `BridgeMode`
+
+`Sim`, `LampTest`, `Maintenance`, `WiringTest`: the protocol's `MODE_*` values.

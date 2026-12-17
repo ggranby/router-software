@@ -467,8 +467,8 @@ def render_provenance(cat):
           "- The UFC/IFEI text controls use DCS indication field names seen in the DCS-BIOS module;",
           "  DCS-BIOS additionally pads and re-maps some of them (e.g. UFC two-digit displays).",
           "  The native exporter sends the raw text, padded to the catalogue length.",
-          "- The legacy v1 path (`DcsBiosSource`, `HornetLinkExport.lua`, `docs/F18C_EXPORT_INVENTORY.md`)",
-          "  is DCS-BIOS based by design and is kept only as a migration fallback.", "",
+          "- `docs/F18C_EXPORT_INVENTORY.md` is the DCS-BIOS baseline used to cross-check this data.",
+          "  Nothing reads it at run time.", "",
           f"### Entries ({len(temp)})", "",
           "| ID | Name | Style | Device | Command(s) | Arg | Values / range / field |",
           "|---|---|---|---|---|---|---|"]

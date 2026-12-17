@@ -14,9 +14,6 @@ set(HORNET_LINK_LIB_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../libraries/HornetLink/src)
 
 add_executable(hornet-link-tests
     test_runner.cpp
-    test_main.cpp
-    test_core.cpp
-    test_profile_store.cpp
     test_hornet_v2.cpp
 )
 

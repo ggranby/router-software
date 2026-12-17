@@ -50,14 +50,6 @@ if(MSVC)
     target_link_options(hornet-link PRIVATE /guard:cf /DYNAMICBASE /NXCOMPAT /CETCOMPAT)
 endif()
 
-# Copy seed configuration files to build directory
-add_custom_command(TARGET hornet-link POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy
-        ${CMAKE_CURRENT_SOURCE_DIR}/src/device_profiles.json
-        $<TARGET_FILE_DIR:hornet-link>/device_profiles.json
-    COMMENT "Copying device_profiles.json to build output directory"
-)
-
 if(HORNET_LINK_ENABLE_IMGUI)
     set(IMGUI_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/imgui")
     if(NOT EXISTS "${IMGUI_DIR}/imgui.h")
@@ -108,7 +100,7 @@ install(TARGETS hornet-link
 )
 
 install(FILES
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/device_profiles.json
+    ${CMAKE_CURRENT_SOURCE_DIR}/lua/HornetLinkNative.lua
     ${CMAKE_CURRENT_SOURCE_DIR}/quick-start.cmd
     ${CMAKE_CURRENT_SOURCE_DIR}/README.md
     DESTINATION .

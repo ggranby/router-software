@@ -57,13 +57,6 @@ set "PACKAGE_ROOT=build\package"
 set "PACKAGE_DIR=%PACKAGE_ROOT%\hornet-link-%CONFIG%"
 set "DIST_DIR=dist"
 set "ZIP_PATH=%DIST_DIR%\hornet-link-%CONFIG%.zip"
-set "JSON_SOURCE="
-
-if exist "%USERPROFILE%\Saved Games\DCS\Scripts\DCS-BIOS\doc\json\*.json" set "JSON_SOURCE=%USERPROFILE%\Saved Games\DCS\Scripts\DCS-BIOS\doc\json"
-if "%JSON_SOURCE%"=="" if exist "%USERPROFILE%\Saved Games\DCS.openbeta\Scripts\DCS-BIOS\doc\json\*.json" set "JSON_SOURCE=%USERPROFILE%\Saved Games\DCS.openbeta\Scripts\DCS-BIOS\doc\json"
-if "%JSON_SOURCE%"=="" if exist "%USERPROFILE%\Saved Games\DCS.openalpha\Scripts\DCS-BIOS\doc\json\*.json" set "JSON_SOURCE=%USERPROFILE%\Saved Games\DCS.openalpha\Scripts\DCS-BIOS\doc\json"
-if "%JSON_SOURCE%"=="" if exist "..\..\Scripts\DCS-BIOS\doc\json\*.json" set "JSON_SOURCE=..\..\Scripts\DCS-BIOS\doc\json"
-
 if exist "%PACKAGE_ROOT%" (
     rmdir /s /q "%PACKAGE_ROOT%"
 )
@@ -74,7 +67,7 @@ if errorlevel 1 exit /b 1
 copy /y "%EXE_SOURCE%" "%PACKAGE_DIR%\hornet-link.exe" >NUL
 if errorlevel 1 exit /b 1
 
-copy /y "build\%CONFIG%\device_profiles.json" "%PACKAGE_DIR%\device_profiles.json" >NUL
+copy /y "lua\HornetLinkNative.lua" "%PACKAGE_DIR%\HornetLinkNative.lua" >NUL
 if errorlevel 1 exit /b 1
 
 copy /y "quick-start.cmd" "%PACKAGE_DIR%\quick-start.cmd" >NUL
@@ -87,12 +80,6 @@ if exist "..\..\LICENSE" (
     copy /y "..\..\LICENSE" "%PACKAGE_DIR%\LICENSE" >NUL
 )
 
-if not "%JSON_SOURCE%"=="" (
-    xcopy "%JSON_SOURCE%" "%PACKAGE_DIR%\json\" /E /I /Y >NUL
-    if errorlevel 1 exit /b 1
-) else (
-    echo [WARN] JSON control database not found in Saved Games or repository doc folder.
-)
 
 if not exist "%DIST_DIR%" mkdir "%DIST_DIR%"
 

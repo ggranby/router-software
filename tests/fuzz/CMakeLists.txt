@@ -1,18 +1,13 @@
 # libFuzzer targets for the untrusted-input parsers. Clang only.
 #   cmake -S tests -B build-fuzz -DCMAKE_CXX_COMPILER=clang++ -DHORNET_LINK_FUZZ=ON
 #   cmake --build build-fuzz
-#   ./build-fuzz/fuzz/fuzz_handshake -max_total_time=60 tests/fuzz/corpus/handshake
+#   ./build-fuzz/fuzz/fuzz_hn_frame -max_total_time=60
 
 if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     message(FATAL_ERROR "HORNET_LINK_FUZZ requires Clang (libFuzzer)")
 endif()
 
 foreach(target
-        fuzz_export_parser
-        fuzz_handshake
-        fuzz_import_line
-        fuzz_rs485_frame
-        fuzz_profile_store
         fuzz_hn_frame
         fuzz_hn_link
         fuzz_native_datagram)

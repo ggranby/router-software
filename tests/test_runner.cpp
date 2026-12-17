@@ -27,9 +27,6 @@ int main() {
     std::cout << "  Hornet Link Test Suite\n";
     std::cout << "========================================\n";
 
-    registerV1Tests();
-    registerCoreTests();
-    registerProfileStoreTests();
     registerHornetV2Tests();
 
     int totalPass = 0, totalFail = 0;

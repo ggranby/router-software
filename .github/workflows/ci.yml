@@ -243,30 +243,8 @@ jobs:
 
       - name: Verify HornetLink library path
         run: |
-          test -f "$GITHUB_WORKSPACE/libraries/HornetLink/src/HornetLink.h"
+          test -f "$GITHUB_WORKSPACE/libraries/HornetLink/src/Hornet.h"
 
-      - name: Compile Mega 2560 master sketch
-        run: |
-          arduino-cli compile \
-            --libraries "$GITHUB_WORKSPACE/libraries" \
-            --fqbn arduino:avr:mega \
-            sketches/sketch_mega2560_master
-
-      - name: Compile Pro Micro slave sketch
-        run: |
-          arduino-cli compile \
-            --libraries "$GITHUB_WORKSPACE/libraries" \
-            --fqbn arduino:avr:leonardo \
-            sketches/sketch_pro_micro_slave
-
-      - name: Compile ESP32 master sketch
-        run: |
-          arduino-cli compile \
-            --libraries "$GITHUB_WORKSPACE/libraries" \
-            --fqbn esp32:esp32:esp32 \
-            sketches/sketch_esp32_master
-
-      # Protocol v2 (Hornet-native) library and examples.
       - name: Compile v2 sketches (Pro Micro / Leonardo)
         run: |
           for s in v2_first_panel v2_master_arm_panel v2_caution_panel; do

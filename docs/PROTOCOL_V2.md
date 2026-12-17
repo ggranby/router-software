@@ -6,16 +6,15 @@ catalogue, values are typed, and the RS-485 bus is collision-free.
 
 | Document | Contents |
 |---|---|
-| This file | Framing, bus rules, timing, addressing, version negotiation |
+| This file | Framing, bus rules, timing, addressing, connection |
 | [PROTOCOL_V2_MESSAGES.md](PROTOCOL_V2_MESSAGES.md) | Every message, payload layout and code (generated) |
 | [`catalog/protocol_v2.json`](../catalog/protocol_v2.json) | Machine-readable spec that the tables and `HnSpec.h` are generated from |
 | [F18C_CONTROL_REFERENCE.md](F18C_CONTROL_REFERENCE.md) | Every F/A-18C control: ID, name, type, positions (generated) |
 | [DCS_DATA_PROVENANCE.md](DCS_DATA_PROVENANCE.md) | Where the DCS device/argument/command numbers came from |
 | [FIRST_PANEL.md](FIRST_PANEL.md) | Beginner guide and troubleshooting table |
 
-The legacy DCS-BIOS-based protocol (v1) is documented in
-[PROTOCOL_REFERENCE.md](PROTOCOL_REFERENCE.md). Both versions are supported
-side by side until v2 has been checked on real panels.
+This is the only protocol the bridge speaks. The earlier DCS-BIOS-based v1
+protocol and its firmware were removed.
 
 ## 1. The pieces
 
@@ -48,7 +47,7 @@ wire frame = COBS(raw frame) + 0x00
 ```
 
 - **CRC**: CRC-16/CCITT-FALSE (poly `0x1021`, init `0xFFFF`) over header and
-  payload. This is the same CRC as v1. Check value: `"123456789"` → `0x29B1`.
+  payload. Check value: `"123456789"` → `0x29B1`.
 - **COBS** removes every `0x00` from the frame, so `0x00` only ever means
   "end of frame". A receiver that joins mid-stream or sees a corrupt byte
   resynchronises at the next `0x00`. It cannot lock onto a false start byte.
@@ -160,21 +159,21 @@ The bridge de-duplicates INPUT frames by `(source, seq)`, so a retry after a
 lost ACK is ACKed again but not sent to DCS twice. The bus master does the
 same for the slaves.
 
-## 6. Connection and version negotiation
+## 6. Connection
 
 1. The bridge opens the COM port and broadcasts `HELLO_REQUEST`.
 2. **v2 board:** answers HELLO (identity, firmware version, catalogue hash,
    board ID), then SUBSCRIBE and SYNC_REPORT. A bus master also answers with
    its own HELLO (role BUS_MASTER) and one `BUS_EVENT JOIN` per online slave.
-3. **v1 board:** ignores the frame (no valid v1 start byte). If no v2 frame
-   arrives within about 200 ms, the bridge falls back to the v1 handshake ping.
+3. **No answer:** if no v2 frame arrives within 2 s (wrong firmware, wrong
+   baud rate, or the board is still booting), the bridge logs it once and
+   keeps sending `HELLO_REQUEST` every 2 s until a board answers.
 4. The bridge can ask any node for `DESCRIBE` (the controls it owns),
    `DIAG` (counters) and `SYNC_REPORT` (physical positions) at any time.
 
-> **Status:** steps 1-4 are implemented in `LinkSession` (bridge) and the
-> firmware. Wiring `LinkSession` and the native UDP source into the bridge's
-> COM-port loop and UI is stage 2; see the future-work list in
-> [DEVELOPER_GUIDE.md](DEVELOPER_GUIDE.md).
+> **Status:** steps 1-3 run in the bridge (`main.cpp`, one `LinkSession` per
+> COM port). The bridge does not send DESCRIBE or DIAG requests yet; see the
+> future-work list in [DEVELOPER_GUIDE.md](DEVELOPER_GUIDE.md).
 
 ## 7. Typed values and inputs
 

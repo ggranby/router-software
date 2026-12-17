@@ -25,7 +25,6 @@ This singular reference document tracks repository cleanup and condensation, pro
    - [Signal Conditioning & Math Filters (`HornetFilters.h`)](#signal-conditioning--math-filters-hornetfiltersh)
    - [Catalogue Types & Lookups (`HornetTypes.h`, `HornetCatalog.h`, `HornetF18C.h`)](#catalogue-types--lookups-hornettypesh-hornetcatalogh-hornetf18ch)
    - [Protocol v2 Framing & Bus Engines (`protocol/Hn*.h`)](#protocol-v2-framing--bus-engines-protocolhnh)
-   - [Protocol v1 Legacy Sub-Bus & DCS-BIOS Bridge (`HornetLink*.h`)](#protocol-v1-legacy-sub-bus--dcs-bios-bridge-hornetlinkh)
 4. [Agent & Contributor Document Navigation](#4-agent--contributor-document-navigation)
 
 ---
@@ -35,7 +34,8 @@ This singular reference document tracks repository cleanup and condensation, pro
 ### What Was Removed
 | File Removed | Reason for Removal |
 |---|---|
-| `RS485_PROTOCOL.md` (root) | Redundant protocol reference at the repository root. Completely consolidated into `docs/PROTOCOL_REFERENCE.md` (Section 5). |
+| Protocol v1 (Dec 2026) | DCS-BIOS-based path replaced by the Hornet-native path: bridge sources `BiosProtocol.hpp`, `ControlDatabase.hpp`, `DcsBiosSource.hpp`, `DcsDirectSource.hpp`, `DeviceRegistry.hpp`, `SimSource.hpp`, `ReplayFileSource.hpp`, `MsfsSource.hpp`, `RS485ProtocolSpec.hpp`, `ProfileStore.hpp` with `device_profiles.json` and `templates/panels.json`; `lua/HornetLinkExport.lua`; firmware `HornetLink*.h`; sketches `sketch_mega2560_master`, `sketch_pro_micro_slave`, `sketch_esp32_master`; tests `test_main.cpp`, `test_core.cpp`, `test_profile_store.cpp` and four fuzzers; `connect-logger.py`, `test-virtual-com.cmd`; `docs/PROTOCOL_REFERENCE.md`, `docs/FIRMWARE_GUIDE.md`. |
+| `RS485_PROTOCOL.md` (root) | Redundant protocol reference at the repository root. Was consolidated into `docs/PROTOCOL_REFERENCE.md`, itself removed with v1. |
 | `DEVELOPMENT.md` (root) | 7-line redirect stub pointing to `docs/DEVELOPER_GUIDE.md`. Redundant. |
 | `docs/INCOMPLETE_ITEMS.md` | 5-line obsolete status stub pointing to `docs/DEVELOPER_GUIDE.md`. Redundant. |
 | `docs/RESUME_GUIDE.md` | 12-line handoff stub pointing to `docs/DEVELOPER_GUIDE.md`. Redundant. |
@@ -45,14 +45,14 @@ This singular reference document tracks repository cleanup and condensation, pro
 | `Programs/multiple-com-ports.cmd` | Obsolete batch script running multiple `connect-serial-port.cmd` loops. Superseded. |
 
 ### What Was Condensed
-- **Wire Protocol Documentation:** `RS485_PROTOCOL.md` was unified with `docs/PROTOCOL_REFERENCE.md`. All specifications for the physical layer, baud rate (250,000 baud 8N1), transceiver direction pin handling, STX length-prefixed framing, Kermit/CCITT-FALSE CRC-16, probe keep-alives, DCS-BIOS delta writes, ASCII import commands, mode management, timing timeouts, and error handling are now in `docs/PROTOCOL_REFERENCE.md`.
+- **Wire Protocol Documentation:** `docs/PROTOCOL_V2.md` (prose) and `docs/PROTOCOL_V2_MESSAGES.md` (generated tables) are the only protocol references.
 - **Developer & Contributor Guidance:** Contributor instructions are consolidated in `CONTRIBUTING.md`, while engineering status and the feature backlog remain in `docs/DEVELOPER_GUIDE.md`. AI agent operational rules and technical constraints are consolidated in `AGENTS.md`.
 
 ### What Stays & Organizational Boundaries
 1. **Arduino Library (`libraries/HornetLink/`):** All Arduino library files remain strictly grouped together under `libraries/HornetLink/src/` with subdirectories `protocol/` and `generated/`.
-2. **Bridge Software (`Programs/dcsbios-serial-bridge/`):** All PC bridge C++ sources, Lua scripts, packaging batch files, and UI templates remain grouped together under `Programs/dcsbios-serial-bridge/`.
-3. **Tools & Generators (`Programs/tools/`):** Code generation scripts (`generate_hornet_catalog.py`, `generate_f18c_inventory.py`), test tools (`connect-logger.py`), and exporter templates remain together in `Programs/tools/`.
-4. **Firmware Sketches (`sketches/`):** Ready-to-flash example sketches for Protocol v1 and Protocol v2 panels across Pro Micro, Mega 2560, ESP32, and Arduino Giga R1 remain together in `sketches/`.
+2. **Bridge Software (`Programs/dcsbios-serial-bridge/`):** All PC bridge C++ sources, Lua scripts, and packaging batch files remain grouped together under `Programs/dcsbios-serial-bridge/`.
+3. **Tools & Generators (`Programs/tools/`):** Code generation scripts (`generate_hornet_catalog.py`, `generate_f18c_inventory.py`), capture and crosswalk tools, and exporter templates remain together in `Programs/tools/`.
+4. **Firmware Sketches (`sketches/`):** Ready-to-flash example sketches for protocol v2 panels across Pro Micro, Mega 2560, ESP32, and Arduino Giga R1 remain together in `sketches/`.
 5. **Catalogue Sources (`catalog/`):** Machine-readable single sources of truth (`fa18c.json`, `protocol_v2.json`) remain in `catalog/`.
 6. **Tests (`tests/`):** Unit tests, mock Arduino stubs, and libFuzzer suites remain in `tests/`.
 7. **Documentation (`docs/` and root):** Clear, non-redundant architectural, protocol, API, and firmware documentation.
@@ -149,11 +149,6 @@ Every file in the repository is cataloged below with its contents, purpose, and 
 - **Does:** Generates an inventory comparing DCS-BIOS addresses to native cockpit control metadata.
 - **Why:** Tracks compatibility and address provenance when importing DCS-BIOS definitions.
 
-#### `Programs/tools/connect-logger.py`
-- **Contains:** Python utility for connecting to serial ports and logging raw frames to disk or terminal.
-- **Does:** Provides interactive serial inspection and diagnostic logging.
-- **Why:** Assists developers in diagnosing serial protocol traffic during board bring-up.
-
 #### `Programs/tools/decode_native_capture.py`
 - **Contains:** Strict chunked native-log decoder and raw/readable/coverage report generation.
 - **Does:** Preserves complete sessions and separate cockpit, external, radio and indication namespaces; suppresses exact repetition in readable output.
@@ -174,7 +169,7 @@ Every file in the repository is cataloged below with its contents, purpose, and 
 ### Documentation (`docs/`)
 
 #### `docs/API_REFERENCE.md`
-- **Contains:** C++ API documentation for core PC bridge classes (`BiosStateMap`, `ExportParser`, `HandshakeParser`, `ISimSource`, `ProfileStore`).
+- **Contains:** C++ API documentation for the bridge (`CatalogState`, `LinkSession`, `NativeLinkNegotiator`, `HornetNativeSource`, `BridgeController`).
 - **Does:** Documents the internal C++ classes, method signatures, and state machine transitions in the bridge.
 - **Why:** Provides PC bridge developers with quick reference documentation for bridge internals.
 
@@ -203,20 +198,10 @@ Every file in the repository is cataloged below with its contents, purpose, and 
 - **Does:** Records memory addresses, bitmasks, bit-shifts, and interaction types for legacy DCS-BIOS compatibility.
 - **Why:** Serves as a reference when mapping legacy DCS-BIOS panels to Hornet Link.
 
-#### `docs/FIRMWARE_GUIDE.md`
-- **Contains:** Hardware selection guide, wiring schematics, library installation instructions, and board comparison table.
-- **Does:** Guides builders through flashing Arduino Mega 2560, Pro Micro, ESP32, and Arduino Giga boards.
-- **Why:** Helps hardware makers assemble and flash working physical panels.
-
 #### `docs/FIRST_PANEL.md`
 - **Contains:** Step-by-step tutorial taking a beginner from a bare Arduino board to a working switch and LED in DCS.
 - **Does:** Explains wiring, sketch writing with `Hornet.h`, and serial monitor debugging.
 - **Why:** Offers the lowest-friction entry point for users building their first cockpit panel.
-
-#### `docs/PROTOCOL_REFERENCE.md`
-- **Contains:** Full wire-level specification for Protocol v1 (DCS-BIOS frames, handshake ping/pong, mode push/ack, import lines, and full RS-485 sub-bus spec).
-- **Does:** Defines byte structures, framing, CRC-16 algorithms, timing, and error recovery for Protocol v1.
-- **Why:** Authoritative specification for Protocol v1 communication.
 
 #### `docs/PROTOCOL_V2.md`
 - **Contains:** Complete specification for Protocol v2 (Hornet-native COBS framing, polled RS-485 bus, typed controls, state broadcast, input forwarding).
@@ -267,41 +252,6 @@ Every file in the repository is cataloged below with its contents, purpose, and 
 - **Does:** Unifies direct Arduino pins, 74HC165 shift registers, 74HC595 output registers, CD4067 analog multiplexers, and diode matrices behind common interfaces.
 - **Why:** Allows cockpit elements to bind seamlessly to multiplexers and shift registers without altering sketch code.
 
-#### `libraries/HornetLink/src/HornetLink.h`
-- **Contains:** Top-level convenience include header for Protocol v1.
-- **Does:** Imports `HornetLinkBase.h`, `HornetLinkSlave.h`, `HornetLinkMaster.h`, `HornetLinkCompatDcsBios.h`, `HornetLinkImport.h`, and `HornetLinkMode.h`.
-- **Why:** Maintains backward compatibility for legacy DCS-BIOS based panels.
-
-#### `libraries/HornetLink/src/HornetLinkBase.h`
-- **Contains:** Protocol v1 frame definitions, header structs, CRC-16 computation, and `hl_subscription_t`.
-- **Does:** Provides core types and CRC validation for Protocol v1 serial packets.
-- **Why:** Shared protocol constants across v1 master and slave implementations.
-
-#### `libraries/HornetLink/src/HornetLinkCompatDcsBios.h`
-- **Contains:** Protocol parser compatibility class `DcsBios::ProtocolParser`.
-- **Does:** Implements the DCS-BIOS byte-stream state machine (sync word detection, address parsing, payload dispatch).
-- **Why:** Enables legacy sketches to parse raw DCS-BIOS streams without external libraries.
-
-#### `libraries/HornetLink/src/HornetLinkImport.h`
-- **Contains:** Helper class `HornetLinkImport` for formatting and sending ASCII import commands (`SET <CONTROL> <VAL>\n`).
-- **Does:** Formats cockpit switch and button presses into DCS import lines.
-- **Why:** Provides input capability for Protocol v1 slave devices.
-
-#### `libraries/HornetLink/src/HornetLinkMaster.h`
-- **Contains:** `HornetLinkMaster` class managing the primary USB link and downstream RS-485 slave bus.
-- **Does:** Discovers slave panels, forwards filtered delta frames, collects import lines, and propagates mode changes.
-- **Why:** Core controller engine for Protocol v1 RS-485 bus master hardware (e.g. Mega 2560).
-
-#### `libraries/HornetLink/src/HornetLinkMode.h`
-- **Contains:** Definitions for operating modes (`kModeSim`, `kModePreflight`, `kModeMaintenance`) and mode callback handlers.
-- **Does:** Manages mode transitions (e.g., triggering lamp tests during Preflight mode).
-- **Why:** Provides system-wide mode coordination between the PC bridge and panels.
-
-#### `libraries/HornetLink/src/HornetLinkSlave.h`
-- **Contains:** `HornetLinkSlave` class for panel boards attached to a Protocol v1 RS-485 sub-bus.
-- **Does:** Listens for addressed packets, validates CRCs, parses DCS-BIOS delta data, and replies to keep-alives.
-- **Why:** Core firmware engine for Protocol v1 slave panels (e.g. Pro Micro).
-
 #### `libraries/HornetLink/src/HornetMcp23017.h`
 - **Contains:** Driver for Microchip MCP23017 16-bit I2C I/O expander chips.
 - **Does:** Configures pin directions, internal pull-ups, and reads/writes 16-bit port registers over I2C.
@@ -350,21 +300,6 @@ Every file in the repository is cataloged below with its contents, purpose, and 
 ---
 
 ### Example Firmware Sketches (`sketches/`)
-
-#### `sketches/sketch_mega2560_master/sketch_mega2560_master.ino`
-- **Contains:** Protocol v1 RS-485 bus master sketch for Arduino Mega 2560.
-- **Does:** Bridges primary USB-CDC to downstream MAX485 transceiver on Serial1.
-- **Why:** Provides a production-ready v1 master firmware example.
-
-#### `sketches/sketch_pro_micro_slave/sketch_pro_micro_slave.ino`
-- **Contains:** Protocol v1 RS-485 slave panel sketch for Arduino Pro Micro (ATmega32U4).
-- **Does:** Receives DCS-BIOS updates over RS-485, drives LEDs, and sends switch input lines.
-- **Why:** Provides a production-ready v1 slave panel firmware example.
-
-#### `sketches/sketch_esp32_master/sketch_esp32_master.ino`
-- **Contains:** Protocol v1 RS-485 bus master sketch for ESP32 boards.
-- **Does:** Bridges USB serial to hardware UART with high baud rates on ESP32 hardware.
-- **Why:** Provides a high-speed v1 master option with modern 32-bit hardware.
 
 #### `sketches/v2_first_panel/v2_first_panel.ino`
 - **Contains:** Minimal Protocol v2 panel example with one switch and one lamp.
@@ -430,20 +365,10 @@ Every file in the repository is cataloged below with its contents, purpose, and 
 - **Does:** Sets up third-party GUI files if building the experimental ImGui interface.
 - **Why:** Isolates optional external GUI dependencies.
 
-#### `test-virtual-com.cmd`
-- **Contains:** Test script setting up paired virtual COM ports for local loopback testing.
-- **Does:** Configures com0com pairs to verify bridge serial behavior without physical hardware.
-- **Why:** Enables automated and manual bridge verification on headless development systems.
-
 #### `serial-monitor.py`
 - **Contains:** Python script monitoring and echoing raw traffic on a serial port.
-- **Does:** Reads serial packets and prints decoded byte streams to the terminal.
+- **Does:** Reads a COM port and prints the raw bytes in hex with a 5 s rate summary.
 - **Why:** Diagnostic tool for validating serial communication independently of the GUI.
-
-#### `lua/HornetLinkExport.lua`
-- **Contains:** Lua export script forwarding DCS-BIOS telemetry over UDP.
-- **Does:** Hooks DCS World telemetry loops and broadcasts cockpit data over local UDP sockets.
-- **Why:** Provides the telemetry feed from DCS World into the bridge for Protocol v1.
 
 #### `lua/HornetLinkNative.lua`
 - **Contains:** Generated Lua exporter for Protocol v2 (Hornet-native).
@@ -455,94 +380,34 @@ Every file in the repository is cataloged below with its contents, purpose, and 
 - **Does:** Records cockpit arguments; the broad recorder also captures indications, telemetry, external candidates and radio frequencies through the DCS log.
 - **Why:** Enables temporary simulator verification without sending cockpit commands. See [native verification workflow and handoff](docs/NATIVE_DCS_VERIFICATION.md).
 
-#### `templates/panels.json`
-- **Contains:** Reference subscription templates for common cockpit panels.
-- **Does:** Defines which addresses and controls belong to specific physical panels.
-- **Why:** Seed configuration for the bridge's profile management.
-
-#### `src/BiosProtocol.hpp`
-- **Contains:** Protocol v1 DCS-BIOS parser (`ExportParser`), state map (`BiosStateMap`), and delta frame builder.
-- **Does:** Parses raw DCS-BIOS byte streams, tracks changed addresses, and encodes subscription-filtered delta frames.
-- **Why:** Core engine for Protocol v1 telemetry processing.
-
-#### `src/ControlDatabase.hpp`
-- **Contains:** In-memory control definition database.
-- **Does:** Maps DCS-BIOS addresses and control names to metadata and categories.
-- **Why:** Provides human-readable control lookups in bridge logs and UI.
-
-#### `src/DcsBiosSource.hpp`
-- **Contains:** `DcsBiosSource` implementation of `ISimSource`.
-- **Does:** Connects to UDP multicast (`239.255.50.10:5010`) or TCP sockets to receive DCS-BIOS streams.
-- **Why:** Standard telemetry receiver for users running DCS-BIOS.
-
-#### `src/DcsDirectSource.hpp`
-- **Contains:** `DcsDirectSource` implementation of `ISimSource`.
-- **Does:** Listens on UDP port 42002 for direct frames from `HornetLinkExport.lua`.
-- **Why:** Low-latency alternative telemetry receiver bypassing multicast.
-
-#### `src/DeviceRegistry.hpp`
-- **Contains:** Device connection manager, handshake parser (`HandshakeParser`), and device descriptors.
-- **Does:** Manages COM port lifecycles, negotiates ping/pong handshakes, and tracks device subscription filters.
-- **Why:** Central registry of all active physical panel connections.
-
 #### `src/HornetNative.hpp`
 - **Contains:** Protocol v2 native types: `CatalogState`, `LinkSession`, `SyncTracker`, and telemetry parsers.
 - **Does:** Manages state tracking, initial sync reconciliation, and named control updates for Protocol v2.
 - **Why:** Core bridge logic for Protocol v2 simulator communication.
 
 #### `src/HornetNativeLink.hpp`
-- **Contains:** Protocol v2 framing and serial session logic on the bridge side.
-- **Does:** Encodes COBS frames, tracks sequence numbers, handles ACKs/NACKs, and routes inputs.
-- **Why:** Bridges PC bridge data structures onto the serial wire for Protocol v2.
+- **Contains:** `NativeLinkNegotiator` (HELLO request, 2 s no-reply notice) and `NativeBridgeRuntime`.
+- **Does:** Wraps one `LinkSession` per COM port; `main.cpp` uses one per port.
+- **Why:** Separates link start-up from the protocol session.
 
 #### `src/HornetNativeSource.hpp`
-- **Contains:** `HornetNativeSource` implementation of `ISimSource`.
+- **Contains:** `HornetNativeSource`, the UDP transport for the exporter.
 - **Does:** Listens on UDP port 42003 for native datagrams from `HornetLinkNative.lua` and sends inputs to 42004.
 - **Why:** Native DCS World telemetry receiver for Protocol v2.
 
 #### `src/LogPost.hpp`
-- **Contains:** Bounded thread-safe logging queue and channel filtering (`kLogSerial`, `kLogDcs`, `kLogSystem`).
-- **Does:** Formats timestamped log messages and dispatches them to UI windows and disk files.
+- **Contains:** `PostLogLine()` and `DrainLogMessages()`.
+- **Does:** Posts log lines from any thread to the UI window as heap-allocated strings, without leaks on shutdown.
 - **Why:** Provides responsive logging without stalling real-time communication threads.
 
-#### `src/MsfsSource.hpp`
-- **Contains:** Placeholder `MsfsSource` implementation of `ISimSource`.
-- **Does:** Provides an interface stub for future Microsoft Flight Simulator SimConnect integration.
-- **Why:** Architecture placeholder for future multi-simulator support.
-
-#### `src/ProfileStore.hpp`
-- **Contains:** Persistent configuration store (`ProfileStore`) with atomic file writes.
-- **Does:** Loads, caches, and saves per-device panel profiles and subscription overrides to JSON.
-- **Why:** Allows physical panels to retain their configuration across bridge restarts.
-
-#### `src/RS485ProtocolSpec.hpp`
-- **Contains:** Protocol v1 wire constants, frame structures, and Kermit CRC-16 implementation.
-- **Does:** Encodes and validates RS-485 sub-bus packets on the PC bridge side.
-- **Why:** Shared wire-level protocol definitions for Protocol v1.
-
-#### `src/ReplayFileSource.hpp`
-- **Contains:** `ReplayFileSource` implementation of `ISimSource`.
-- **Does:** Reads pre-recorded binary telemetry capture files and replays them with calibrated timing.
-- **Why:** Enables offline development and repeatable testing without running DCS World.
-
-#### `src/SimSource.hpp`
-- **Contains:** Abstract base interface `ISimSource` and source state enumerations.
-- **Does:** Decouples simulator telemetry sources from bridge core processing.
-- **Why:** Enables hot-swapping between DCS-BIOS, native UDP, replay files, and future simulators.
-
 #### `src/TextConv.hpp`
-- **Contains:** UTF-8 / UTF-16 conversion helpers (`ToWide`, `ToUtf8`).
+- **Contains:** `Utf8ToWide()`.
 - **Does:** Converts character encodings between Win32 Unicode APIs and standard C++ strings.
 - **Why:** Ensures clean Unicode handling across Windows API boundaries.
 
-#### `src/device_profiles.json`
-- **Contains:** Shipped default device configuration profiles.
-- **Does:** Provides initial subscription configurations for known panel hardware.
-- **Why:** Default configuration shipped alongside the application.
-
 #### `src/main.cpp`
-- **Contains:** Windows GUI application entry point, message pump, window layout, and event handlers.
-- **Does:** Initializes the Win32 window, renders controls, connects serial ports, and runs the bridge loop.
+- **Contains:** Windows GUI entry point, window layout and event handlers, and `BridgeController`.
+- **Does:** Runs the native exporter source and one protocol v2 session per COM port; mode buttons, node list, logging and capture.
 - **Why:** Primary user-facing desktop application.
 
 #### `src/main_imgui.cpp`
@@ -579,34 +444,24 @@ Every file in the repository is cataloged below with its contents, purpose, and 
 - **Does:** Rejects malformed/incomplete evidence and tests namespace, source precedence, conservative mappings and channel decoding.
 - **Why:** Prevents corrupted evidence or inferred mappings from silently appearing verified.
 
-#### `tests/test_main.cpp`
-- **Contains:** Main entry point and test runner for C++ test execution.
-- **Does:** Initializes test fixtures, runs registered test suites, and reports pass/fail tallies.
-- **Why:** Lightweight test runner with zero external dependencies.
+#### `tests/test_runner.cpp`
+- **Contains:** The suite registry (`createSuite`, `addTest`) and `main()`.
+- **Does:** Registers every suite, runs them, prints a summary and returns non-zero on failure.
+- **Why:** Keeps the runner independent of any one test file.
 
 #### `tests/test_framework.hpp`
-- **Contains:** Header-only unit testing macros (`TEST_CASE`, `ASSERT_EQ`, `ASSERT_TRUE`, `ASSERT_FALSE`).
+- **Contains:** `TestSuite`, `EXPECT_TRUE`, `EXPECT_EQ`, and the `register*Tests()` declarations.
 - **Does:** Provides an assertion framework similar to Catch2 or GoogleTest without external package overhead.
 - **Why:** Enables fast, dependency-free test compilation across all supported compilers.
-
-#### `tests/test_core.cpp`
-- **Contains:** Unit tests for Protocol v1 core bridge logic (DCS-BIOS parser, delta frame generation, handshake decoder).
-- **Does:** Verifies frame synchronization, address merging, subscription filtering, and CRC validation.
-- **Why:** Prevents regressions in Protocol v1 bridge processing.
 
 #### `tests/test_hornet_v2.cpp`
 - **Contains:** Unit tests for Protocol v2 logic (COBS framing, simulated RS-485 bus master and slaves, state broadcasting).
 - **Does:** Tests bus arbitration, duplicate rejection, drop/rejoin cycles, and corruption recovery.
 - **Why:** Validates Protocol v2 behavior against simulated bus topologies.
 
-#### `tests/test_profile_store.cpp`
-- **Contains:** Unit tests for `ProfileStore` JSON parsing, override persistence, and atomic file saving.
-- **Does:** Verifies that device subscriptions and configuration settings save and reload correctly.
-- **Why:** Ensures reliability of device profile storage.
-
 #### `tests/arduino_stub/Arduino.h`
 - **Contains:** Mock Arduino runtime environment for host C++ compilation on Linux and Windows.
-- **Does:** Emulates `millis()`, `micros()`, `pinMode()`, `digitalRead()`, `digitalWrite()`, `analogRead()`, and `Stream`.
+- **Does:** Stubs `pinMode()`, `digitalRead()`, `digitalWrite()`, `analogRead()`, `shiftOut()` and friends, and defines the core's `bit()`/`bitRead()`/`bitSet()`/`bitClear()` macros so name clashes fail in the tests.
 - **Why:** Allows Arduino library firmware code to be compiled and tested natively under desktop C++ test runners.
 
 #### `tests/fuzz/CMakeLists.txt`
@@ -614,8 +469,8 @@ Every file in the repository is cataloged below with its contents, purpose, and 
 - **Does:** Configures fuzz testing binaries with sanitizer coverage instrumentation.
 - **Why:** Enables automated continuous fuzz testing in CI.
 
-#### `tests/fuzz/fuzz_*.cpp` (8 files)
-- **Files:** `fuzz_export_parser.cpp`, `fuzz_handshake.cpp`, `fuzz_hn_frame.cpp`, `fuzz_hn_link.cpp`, `fuzz_import_line.cpp`, `fuzz_native_datagram.cpp`, `fuzz_profile_store.cpp`, `fuzz_rs485_frame.cpp`.
+#### `tests/fuzz/fuzz_*.cpp` (3 files)
+- **Files:** `fuzz_hn_frame.cpp`, `fuzz_hn_link.cpp`, `fuzz_native_datagram.cpp`.
 - **Contains:** libFuzzer target functions feeding mutated byte streams into parsers and decoders.
 - **Does:** Stresses decoders to detect buffer overflows, unhandled edge cases, memory leaks, and crashes.
 - **Why:** Guarantees robustness against malformed or malicious network/serial data.
@@ -624,7 +479,7 @@ Every file in the repository is cataloged below with its contents, purpose, and 
 
 ## 3. Arduino Library Function Catalog & Reference
 
-This section catalogs every public class, function, method, and constructor across `libraries/HornetLink/` for both Protocol v2 and Protocol v1.
+This section catalogs every public class, function, method, and constructor across `libraries/HornetLink/`.
 
 ---
 
@@ -937,35 +792,6 @@ uint16_t computeCrc16(const uint8_t* data, size_t len);
 
 ---
 
-### Protocol v1 Legacy Sub-Bus & DCS-BIOS Bridge (`HornetLink*.h`)
-
-#### Class `HornetLinkSlave` (`HornetLinkSlave.h`)
-```cpp
-HornetLinkSlave(uint8_t busAddress, int dirPin = -1);
-void begin(HardwareSerial& serial, uint32_t baud = 250000);
-void loop();
-void setModeHandler(void (*handler)(uint8_t mode));
-bool sendImport(const char* line);
-```
-- **Use:** Powers legacy DCS-BIOS slave boards on an RS-485 bus. Receives filtered delta frames, updates local outputs, and sends ASCII import lines to the master.
-
-#### Class `HornetLinkMaster` (`HornetLinkMaster.h`)
-```cpp
-HornetLinkMaster(HardwareSerial& busSerial, int dirPin = -1);
-void begin(Stream& pcStream, uint32_t busBaud = 250000);
-void loop();
-void registerSlave(uint8_t address, const char* name, const hl_subscription_t* subs, size_t subCount);
-```
-- **Use:** Runs on an Arduino Mega 2560 or ESP32 acting as a Protocol v1 RS-485 master. Bridges PC DCS-BIOS data to slave panels.
-
-#### Class `DcsBios::ProtocolParser` (`HornetLinkCompatDcsBios.h`)
-```cpp
-void processChar(uint8_t c);
-```
-- **Use:** State machine detecting `0x55 0x55 0x55 0x55` sync words and dispatching 16-bit address write records to registered subscribers.
-
----
-
 ## 4. Agent & Contributor Document Navigation
 
 Use this navigation table to locate detailed information across the repository:
@@ -976,11 +802,9 @@ Use this navigation table to locate detailed information across the repository:
 | **Human Contributor Workflow & Local Setup** | [`CONTRIBUTING.md`](CONTRIBUTING.md) |
 | **Full File Inventory & Arduino Function Catalog** | [`REFERENCE.md`](REFERENCE.md) *(this document)* |
 | **System Architecture & Data Flow** | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) |
-| **Protocol v1 Wire Specification (DCS-BIOS & RS-485)** | [`docs/PROTOCOL_REFERENCE.md`](docs/PROTOCOL_REFERENCE.md) |
 | **Protocol v2 Specification (Hornet-Native COBS)** | [`docs/PROTOCOL_V2.md`](docs/PROTOCOL_V2.md) |
 | **Protocol v2 Message Tables & IDs** | [`docs/PROTOCOL_V2_MESSAGES.md`](docs/PROTOCOL_V2_MESSAGES.md) |
 | **F/A-18C Cockpit Control Identifiers** | [`docs/F18C_CONTROL_REFERENCE.md`](docs/F18C_CONTROL_REFERENCE.md) |
 | **Step-by-Step First Panel Tutorial** | [`docs/FIRST_PANEL.md`](docs/FIRST_PANEL.md) |
-| **Hardware Selection & Firmware Flashing** | [`docs/FIRMWARE_GUIDE.md`](docs/FIRMWARE_GUIDE.md) |
 | **Engineering Status & Future Roadmap** | [`docs/DEVELOPER_GUIDE.md`](docs/DEVELOPER_GUIDE.md) |
 | **Release Packaging & Tagging** | [`docs/RELEASE_PROCESS.md`](docs/RELEASE_PROCESS.md) |

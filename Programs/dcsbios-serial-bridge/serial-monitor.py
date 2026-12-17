@@ -1,5 +1,5 @@
 """
-DCS-BIOS Serial Bridge - COM Port Monitor
+Hornet Link - COM Port Monitor (raw bytes in hex)
 Usage:  python serial-monitor.py [COM_NUMBER]
         python serial-monitor.py 11          # monitor COM11
 
@@ -23,7 +23,7 @@ def main():
     port_num = int(sys.argv[1]) if len(sys.argv) > 1 else 11
     port_name = f"COM{port_num}"
 
-    print(f"DCS-BIOS Serial Monitor  |  {port_name} @ {BAUD} 8N1")
+    print(f"Hornet Link Serial Monitor  |  {port_name} @ {BAUD} 8N1")
     print("Press Ctrl-C to stop.\n")
 
     try:
