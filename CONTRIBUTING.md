@@ -49,7 +49,7 @@ cmake -S . -B build -G "Visual Studio 17 2022" -A x64
 cmake --build build --config Release
 ```
 
-Or cross-compile on Linux with MinGW:
+Or, without Windows, cross-compile on Linux with MinGW (a local check; CI uses MSVC `/WX`):
 
 ```bash
 cd Programs/dcsbios-serial-bridge
@@ -95,7 +95,7 @@ luacheck .
   - **No Virtual Destructors on Bases:** Base classes must use `protected: ~Base() = default;` to prevent dragging `operator delete` into AVR binaries.
   - **No CTAD:** Avoid C++17 Class Template Argument Deduction in library headers.
 - **Defensive Parsing:** Treat all serial and network data as untrusted. Strictly bounds-check all incoming frames, lengths, and indices.
-- **Clean Commits:** Do not commit build artifacts (`build/`, `build-tests/`, `tests/build/`, `.exe`), generated documentation (`docs/doxygen/`), or credentials/secrets.
+- **Clean Commits:** Do not commit build artifacts (`build/`, `build-tests/`, `tests/build/`, `.exe`) or credentials/secrets.
 
 ---
 

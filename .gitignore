@@ -23,8 +23,6 @@ Makefile
 CTestTestfile.cmake
 
 # Generated documentation
-docs/doxygen/
-doxygen-output.log
 
 # OS specific
 .DS_Store

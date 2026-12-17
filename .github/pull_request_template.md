@@ -9,7 +9,7 @@
 ## Testing
 
 - [ ] Unit tests added/updated and passing (`ctest`)
-- [ ] Bridge builds (MSVC or MinGW)
+- [ ] Bridge builds (MSVC `/WX`, or MinGW `-Werror` locally)
 - [ ] Arduino sketches compile (if firmware changed)
 - [ ] Hardware / simulator verification (describe below, or state "not performed")
 

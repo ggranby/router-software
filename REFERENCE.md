@@ -72,7 +72,7 @@ Every file in the repository is cataloged below with its contents, purpose, and 
 
 #### `.clang-tidy`
 - **Contains:** Static analysis check definitions (`modernize-*`, `bugprone-*`, `cert-*`, `clang-analyzer-*`) and header filters.
-- **Does:** Directs `clang-tidy` in CI to detect memory leaks, uninitialized variables, and suboptimal constructs.
+- **Does:** Directs `clang-tidy` (local runs and editors; not in CI) to detect memory leaks, uninitialized variables, and suboptimal constructs.
 - **Why:** Provides advisory static analysis in CI to improve bridge code reliability.
 
 #### `.editorconfig`
@@ -81,7 +81,7 @@ Every file in the repository is cataloged below with its contents, purpose, and 
 - **Why:** Prevents formatting discrepancies across operating systems.
 
 #### `.gitignore`
-- **Contains:** Rules ignoring build outputs (`build/`, `build-*/`, `tests/build/`), binaries (`*.exe`, `*.bin`), IDE caches (`.vs/`, `.vscode/`), and Doxygen outputs (`docs/doxygen/`).
+- **Contains:** Rules ignoring build outputs (`build/`, `build-*/`, `tests/build/`), binaries (`*.exe`, `*.bin`), and IDE caches (`.vs/`, `.vscode/`).
 - **Does:** Prevents transient artifacts and compiler outputs from being tracked in git.
 - **Why:** Keeps the repository tree clean and PR diffs minimal.
 
@@ -99,11 +99,6 @@ Every file in the repository is cataloged below with its contents, purpose, and 
 - **Contains:** Contributor guidelines, development environment setup, local build and test commands, style rules, and PR workflow.
 - **Does:** Guides human developers on how to fork, develop, test, and submit contributions.
 - **Why:** Standardizes the contribution workflow for open-source community contributors.
-
-#### `Doxyfile`
-- **Contains:** Doxygen configuration for extracting code documentation from `Programs/dcsbios-serial-bridge/src` and `libraries/HornetLink/src`.
-- **Does:** Generates HTML API documentation for public C++ types and functions.
-- **Why:** Enables automated documentation builds verified in CI.
 
 #### `LICENSE`
 - **Contains:** Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International (CC BY-NC-SA 4.0) license text.
@@ -333,7 +328,7 @@ Every file in the repository is cataloged below with its contents, purpose, and 
 #### `CMakeLists.txt`
 - **Contains:** CMake build configuration for the Windows bridge executable (`hornet-link.exe`).
 - **Does:** Configures compilers, defines Windows macros (`UNICODE`, `WIN32_LEAN_AND_MEAN`), links Win32 libraries (`ws2_32`, `shlwapi`, `comdlg32`), and sets up CPack installers.
-- **Why:** Provides cross-platform CMake build generation for MSVC and MinGW.
+- **Why:** CMake build for MSVC; the app is built with `/W4 /WX`.
 
 #### `README.md`
 - **Contains:** Bridge documentation, GUI feature list, CLI startup flags, and build instructions.
@@ -359,11 +354,6 @@ Every file in the repository is cataloged below with its contents, purpose, and 
 - **Contains:** Helper script to quickly build and launch the bridge in Debug or Release mode.
 - **Does:** Streamlines local iteration during development on Windows.
 - **Why:** Provides a one-click build-and-run workflow.
-
-#### `setup-imgui.cmd`
-- **Contains:** Script to fetch and configure Dear ImGui dependencies for alternate GUI backends.
-- **Does:** Sets up third-party GUI files if building the experimental ImGui interface.
-- **Why:** Isolates optional external GUI dependencies.
 
 #### `serial-monitor.py`
 - **Contains:** Python script monitoring and echoing raw traffic on a serial port.
@@ -409,11 +399,6 @@ Every file in the repository is cataloged below with its contents, purpose, and 
 - **Contains:** Windows GUI entry point, window layout and event handlers, and `BridgeController`.
 - **Does:** Runs the native exporter source and one protocol v2 session per COM port; mode buttons, node list, logging and capture.
 - **Why:** Primary user-facing desktop application.
-
-#### `src/main_imgui.cpp`
-- **Contains:** Alternative Dear ImGui frontend implementation.
-- **Does:** Renders an experimental hardware-accelerated GUI interface.
-- **Why:** Serves as a prototype for modern, cross-platform UI rendering.
 
 #### `src/version.rc.in`
 - **Contains:** Windows resource script template for version information and file metadata.

@@ -57,7 +57,6 @@ Both ends are built from one control catalogue (`catalog/fa18c.json`):
 | `HornetNativeLink.hpp` | `NativeLinkNegotiator` (HELLO request and timeout) and `NativeBridgeRuntime` |
 | `HornetNativeSource.hpp` | UDP transport for the exporter (42003 in, 42004 out) |
 | `LogPost.hpp`, `TextConv.hpp` | Thread-safe log posting to the UI, UTF-8 to UTF-16 |
-| `main_imgui.cpp` | Optional Dear ImGui UI prototype (off by default) |
 
 ### Firmware (`libraries/HornetLink/src/`)
 

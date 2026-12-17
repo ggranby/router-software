@@ -23,6 +23,12 @@ in `libraries/HornetLink/library.properties`.
 - Test `main()` and suite registry moved to `tests/test_runner.cpp`.
 
 ### Removed
+- The Dear ImGui UI prototype (`main_imgui.cpp`, `setup-imgui.cmd`, the
+  `HORNET_LINK_ENABLE_IMGUI` option and `quick-start.cmd --imgui`).
+- CI jobs that could not fail or duplicated another: clang-tidy (advisory),
+  Doxygen (output was discarded, `Doxyfile` removed), the MinGW compile check
+  (replaced by `/WX` on the MSVC app build) and the separate Windows unit-test
+  job (now the first steps of the Windows build job).
 - Protocol v1 and everything DCS-BIOS-based at run time: the DCS-BIOS UDP/TCP,
   Lua-direct (42002), replay and MSFS-stub sources, the v1 handshake, delta
   frames and import lines, the control database, `ProfileStore` with
